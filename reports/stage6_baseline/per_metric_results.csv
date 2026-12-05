@@ -1,0 +1,5 @@
+metric_name,unit,n_windows,chronos2_mae,chronos2_rmse,chronos2_mase,chronos2_quantile_loss,naive_mae,naive_rmse,naive_mase,beats_naive_mae
+cpu,%,450,0.2039,0.2695,3.2876,0.0752,0.2152,0.2839,3.4059,True
+latency_p50,ms,450,1.1154,1.2854,31.0452,0.4016,0.9906,1.2057,30.3315,False
+latency_p90,ms,450,3.2949,3.9064,51.8183,1.2542,2.4582,3.0734,51.0877,False
+mem,MB,450,0.0975,0.1255,10.5102,0.0388,0.0768,0.1116,9.4326,False

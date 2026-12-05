@@ -1,0 +1,95 @@
+{
+  "eval": {
+    "checkpoint_dir": "C:\\Users\\DELL\\Desktop\\projects\\CausalTwin\\models\\causaltwin_cloudlstm_v2",
+    "test_windows": 91983,
+    "test_episodes": 99,
+    "inference_latency_s": 38.0545,
+    "device": "cpu",
+    "models": {
+      "cloudlstm": {
+        "per_metric": {
+          "cpu": {
+            "mae": 0.258151,
+            "rmse": 0.803901,
+            "nmae_std": 0.035133,
+            "nmae_iqr": 0.091469,
+            "smape": 10.885882,
+            "valid_count": 1102339
+          },
+          "mem": {
+            "mae": 0.67272,
+            "rmse": 9.66088,
+            "nmae_std": 0.005918,
+            "nmae_iqr": 0.003872,
+            "smape": 0.501567,
+            "valid_count": 1103796
+          },
+          "latency_p50": {
+            "mae": 9.420519,
+            "rmse": 810.133218,
+            "nmae_std": 0.016704,
+            "nmae_iqr": 0.283324,
+            "smape": 2.98398,
+            "valid_count": 1036807
+          },
+          "latency_p90": {
+            "mae": 31.107166,
+            "rmse": 526.942998,
+            "nmae_std": 0.02764,
+            "nmae_iqr": 0.369264,
+            "smape": 4.379669,
+            "valid_count": 1036807
+          }
+        },
+        "macro_nmae_std": 0.021349,
+        "macro_nmae_iqr": 0.186982
+      },
+      "naive_persistence": {
+        "per_metric": {
+          "cpu": {
+            "mae": 0.244181,
+            "rmse": 0.896025,
+            "nmae_std": 0.033232,
+            "nmae_iqr": 0.086519,
+            "smape": 9.951817,
+            "valid_count": 1102339
+          },
+          "mem": {
+            "mae": 0.490196,
+            "rmse": 9.450211,
+            "nmae_std": 0.004312,
+            "nmae_iqr": 0.002822,
+            "smape": 0.37297,
+            "valid_count": 1103796
+          },
+          "latency_p50": {
+            "mae": 5.311832,
+            "rmse": 214.887545,
+            "nmae_std": 0.009419,
+            "nmae_iqr": 0.159754,
+            "smape": 2.62229,
+            "valid_count": 1036807
+          },
+          "latency_p90": {
+            "mae": 18.996119,
+            "rmse": 303.953228,
+            "nmae_std": 0.016879,
+            "nmae_iqr": 0.225497,
+            "smape": 3.402504,
+            "valid_count": 1036807
+          }
+        },
+        "macro_nmae_std": 0.01596,
+        "macro_nmae_iqr": 0.118648
+      }
+    },
+    "beats_naive_persistence": false,
+    "metadata_sha256": "10a24ff82e8b7cf0b3c77e3a02cb1a7d5b27777c9fe76c676f1618a415ade44b"
+  },
+  "gate": {
+    "eval_verified": false,
+    "issues": [
+      "CloudLSTM macro_nmae_std did not beat or match naive_persistence"
+    ]
+  }
+}

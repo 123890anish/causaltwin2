@@ -1,0 +1,140 @@
+{
+  "saved_at": "2026-12-03T09:20:13.909549+00:00",
+  "data_hash": "bddba47c59ac",
+  "targets": [
+    "cpu",
+    "mem",
+    "latency_p95",
+    "error_rate",
+    "rps"
+  ],
+  "actions": [
+    "replicas",
+    "cpu_limit",
+    "mem_limit",
+    "fault_active"
+  ],
+  "pred_len": 24,
+  "ctx_len": 192,
+  "freq": "5s",
+  "quantiles": [
+    0.1,
+    0.5,
+    0.9
+  ],
+  "metrics": {
+    "episode_count": 3,
+    "row_count": 5052,
+    "target_stds": {
+      "cpu": 29.973466,
+      "mem": 197.1243,
+      "latency_p95": 206.0579,
+      "error_rate": 0.005626,
+      "rps": 110.488272
+    },
+    "zero_shot_no_covariates": {
+      "overall": {
+        "mae": 4.931172,
+        "rmse": 10.694191,
+        "quantile_loss": 2.191676
+      },
+      "per_target": {
+        "cpu": {
+          "mae": 6.971431,
+          "rmse": 8.177306,
+          "quantile_loss": 2.945999
+        },
+        "mem": {
+          "mae": 1.276949,
+          "rmse": 1.476032,
+          "quantile_loss": 0.569845
+        },
+        "latency_p95": {
+          "mae": 1.056363,
+          "rmse": 1.791786,
+          "quantile_loss": 0.511583
+        },
+        "error_rate": {
+          "mae": 0.0,
+          "rmse": 0.0,
+          "quantile_loss": 0.0
+        },
+        "rps": {
+          "mae": 15.351117,
+          "rmse": 17.356917,
+          "quantile_loss": 6.930951
+        }
+      }
+    },
+    "zero_shot_with_covariates": {
+      "overall": {
+        "mae": 4.280443,
+        "rmse": 9.327586,
+        "quantile_loss": 1.942678
+      },
+      "per_target": {
+        "cpu": {
+          "mae": 3.771533,
+          "rmse": 4.647309,
+          "quantile_loss": 1.705497
+        },
+        "mem": {
+          "mae": 0.962604,
+          "rmse": 1.138439,
+          "quantile_loss": 0.450836
+        },
+        "latency_p95": {
+          "mae": 1.068481,
+          "rmse": 1.796786,
+          "quantile_loss": 0.516105
+        },
+        "error_rate": {
+          "mae": 0.0,
+          "rmse": 0.0,
+          "quantile_loss": 0.0
+        },
+        "rps": {
+          "mae": 15.599597,
+          "rmse": 17.597305,
+          "quantile_loss": 7.040955
+        }
+      }
+    },
+    "lora_with_covariates": {
+      "overall": {
+        "mae": 4.268798,
+        "rmse": 9.305147,
+        "quantile_loss": 1.936186
+      },
+      "per_target": {
+        "cpu": {
+          "mae": 3.754794,
+          "rmse": 4.628401,
+          "quantile_loss": 1.692299
+        },
+        "mem": {
+          "mae": 0.960988,
+          "rmse": 1.137054,
+          "quantile_loss": 0.450143
+        },
+        "latency_p95": {
+          "mae": 1.062006,
+          "rmse": 1.791032,
+          "quantile_loss": 0.513176
+        },
+        "error_rate": {
+          "mae": 0.0,
+          "rmse": 0.0,
+          "quantile_loss": 0.0
+        },
+        "rps": {
+          "mae": 15.5662,
+          "rmse": 17.564238,
+          "quantile_loss": 7.025314
+        }
+      }
+    },
+    "action_sensitivity_passed": true,
+    "max_action_diff": 0.987639
+  }
+}

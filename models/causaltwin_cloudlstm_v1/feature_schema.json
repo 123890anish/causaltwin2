@@ -1,0 +1,20 @@
+{
+  "input_features": [
+    "cpu",
+    "mem",
+    "latency_p50",
+    "latency_p90"
+  ],
+  "target_features": [
+    "cpu",
+    "mem",
+    "latency_p50",
+    "latency_p90"
+  ],
+  "units": {
+    "cpu": "%",
+    "mem": "MB",
+    "latency_p50": "ms",
+    "latency_p90": "ms"
+  }
+}

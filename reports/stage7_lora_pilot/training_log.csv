@@ -1,0 +1,3 @@
+epoch,grad_norm,learning_rate,loss,step,eval_loss,eval_runtime,eval_samples_per_second,eval_steps_per_second
+1.0,23.618791580200195,1.0000000000000001e-07,4.458738098144531,100,,,,
+1.0,,,,100,4.242288112640381,12.0799,16.556,16.556

@@ -1,0 +1,88 @@
+{
+  "train_windows": 2000,
+  "covered_families": 88,
+  "total_train_families": 88,
+  "baseline_val_mae": {
+    "cpu": 0.1663,
+    "latency_p50": 0.8185,
+    "latency_p90": 3.1624,
+    "mem": 0.1349
+  },
+  "runs": [
+    {
+      "run": "bs1_s100_seed42",
+      "seed": 42,
+      "batch_size": 1,
+      "num_steps": 100,
+      "oom": false,
+      "train_seconds": 21.71,
+      "peak_vram_mb": 956.0,
+      "val_mae": {
+        "cpu": 0.1649,
+        "latency_p50": 0.8998,
+        "latency_p90": 3.5832,
+        "mem": 0.1758
+      }
+    },
+    {
+      "run": "bs1_s100_seed123",
+      "seed": 123,
+      "batch_size": 1,
+      "num_steps": 100,
+      "oom": false,
+      "train_seconds": 18.26,
+      "peak_vram_mb": 956.4,
+      "val_mae": {
+        "cpu": 0.1649,
+        "latency_p50": 0.9,
+        "latency_p90": 3.5819,
+        "mem": 0.1761
+      }
+    },
+    {
+      "run": "bs2_s100_seed42",
+      "seed": 42,
+      "batch_size": 2,
+      "num_steps": 100,
+      "oom": false,
+      "train_seconds": 20.24,
+      "peak_vram_mb": 970.1,
+      "val_mae": {
+        "cpu": 0.1616,
+        "latency_p50": 0.8059,
+        "latency_p90": 3.8077,
+        "mem": 0.1476
+      }
+    },
+    {
+      "run": "bs4_s100_seed42",
+      "seed": 42,
+      "batch_size": 4,
+      "num_steps": 100,
+      "oom": false,
+      "train_seconds": 19.64,
+      "peak_vram_mb": 997.5,
+      "val_mae": {
+        "cpu": 0.1668,
+        "latency_p50": 0.8346,
+        "latency_p90": 3.3112,
+        "mem": 0.2036
+      }
+    },
+    {
+      "run": "bs4_s250_seed42",
+      "seed": 42,
+      "batch_size": 4,
+      "num_steps": 250,
+      "oom": false,
+      "train_seconds": 45.11,
+      "peak_vram_mb": 997.5,
+      "val_mae": {
+        "cpu": 0.1701,
+        "latency_p50": 0.9136,
+        "latency_p90": 3.5001,
+        "mem": 0.2112
+      }
+    }
+  ]
+}

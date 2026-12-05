@@ -1,0 +1,18 @@
+service: payment-service
+resources:
+  min_replicas: 2
+  max_replicas: 8
+  max_cpu_percent: 80
+  max_memory_percent: 85
+budget:
+  max_hourly_cost: 100
+slo:
+  max_p99_latency_ms: 300
+  max_error_rate: 0.01
+  min_cpu_headroom_percent: 20
+  min_memory_headroom_percent: 15
+operational:
+  cooldown_seconds: 300
+  max_replica_change_per_interval: 2
+  allowed_actions: [scale_replicas, rate_limit, traffic_shift, parameter_tuning]
+  allowed_combinations: []     # empty = single actions only

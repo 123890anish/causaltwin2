@@ -1,0 +1,5 @@
+experiment,base_model,batch_size,target_steps,actual_steps,learning_rate,seed,ctx_len,pred_len,train_windows,checkpoint_path
+bs1_steps100_seed42,amazon/chronos-2,1,100,100,1e-05,42,256,12,1200,C:/Users/DELL/Desktop/projects/CausalTwin/models/causaltwin_chronos2_lora_stage7b/bs1_steps100_seed42
+bs2_steps100_seed42,amazon/chronos-2,2,100,100,1e-05,42,256,12,1200,C:/Users/DELL/Desktop/projects/CausalTwin/models/causaltwin_chronos2_lora_stage7b/bs2_steps100_seed42
+bs2_steps250_seed42,amazon/chronos-2,2,250,250,1e-05,42,256,12,1200,C:/Users/DELL/Desktop/projects/CausalTwin/models/causaltwin_chronos2_lora_stage7b/bs2_steps250_seed42
+bs2_steps500_seed42,amazon/chronos-2,2,500,500,1e-05,42,256,12,1200,C:/Users/DELL/Desktop/projects/CausalTwin/models/causaltwin_chronos2_lora_stage7b/bs2_steps500_seed42

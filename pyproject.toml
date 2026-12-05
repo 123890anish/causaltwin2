@@ -1,0 +1,62 @@
+[project]
+name = "causaltwin"
+version = "0.1.0"
+description = "CausalTwin starter full-stack dashboard with Django ASGI, React Vite, data pipeline, and Logfire observability"
+requires-python = ">=3.11"
+dependencies = [
+    "django>=5.1,<6.0",
+    "uvicorn[standard]>=0.32.0",
+    "djangorestframework>=3.15.2",
+    "djangorestframework-simplejwt>=5.3.1",
+    "django-cors-headers>=4.6.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "logfire[django]>=2.0.0",
+    "tigramite>=5.2.10",
+    "dowhy>=0.14",
+    "networkx>=3.5",
+    "scipy>=1.15.0",
+    "pandas>=2.2.0",
+    "pyarrow>=18.0.0",
+    "scikit-learn>=1.6.0",
+    "chronos-forecasting>=2.1",
+    "peft>=0.14.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch==2.14.1",
+    "transformers>=4.51.0",
+    "accelerate>=1.0.0",
+    "bitsandbytes>=0.44.0",
+    "rank-bm25>=0.2.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-django>=4.9.0",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
+pythonpath = ["backend", "."]
+testpaths = ["backend", "embeddging", "transformer", "chronous", "NNR", "optimization", "explanation", "data_pipeline", "validation", "tests"]
+python_files = ["tests.py", "test_*.py", "*_tests.py"]
+markers = [
+    "gpu: tests requiring CUDA GPU and large model weights",
+    "slow: tests that run heavy multi-step pipelines or datasets",
+]
+filterwarnings = [
+    "ignore:The copy keyword is deprecated:DeprecationWarning:dowhy\\..*",
+    "ignore:The copy keyword is deprecated::dowhy\\..*",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }

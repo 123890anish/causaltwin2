@@ -1,0 +1,54 @@
+[
+  {
+    "epoch": 1,
+    "train_loss": 1449983.369776,
+    "val_loss": 2261137.733072,
+    "grad_norm_mean": 31.544174,
+    "grad_norm_max": 49098.140625,
+    "val_pred_std": 1.239129,
+    "lr": 0.001,
+    "duration_s": 388.408,
+    "vanishing_grad_flag": false,
+    "exploding_grad_flag": true,
+    "constant_pred_flag": false
+  },
+  {
+    "epoch": 2,
+    "train_loss": 1440808.02658,
+    "val_loss": 2261144.535406,
+    "grad_norm_mean": 32.647202,
+    "grad_norm_max": 14340.394531,
+    "val_pred_std": 1.237325,
+    "lr": 0.001,
+    "duration_s": 509.462,
+    "vanishing_grad_flag": false,
+    "exploding_grad_flag": true,
+    "constant_pred_flag": false
+  },
+  {
+    "epoch": 3,
+    "train_loss": 1447775.186724,
+    "val_loss": 2261148.333599,
+    "grad_norm_mean": 36.752236,
+    "grad_norm_max": 26032.345703,
+    "val_pred_std": 1.240549,
+    "lr": 0.001,
+    "duration_s": 451.405,
+    "vanishing_grad_flag": false,
+    "exploding_grad_flag": true,
+    "constant_pred_flag": false
+  },
+  {
+    "epoch": 4,
+    "train_loss": 1435995.475998,
+    "val_loss": 2261141.106331,
+    "grad_norm_mean": 37.670012,
+    "grad_norm_max": 13391.097656,
+    "val_pred_std": 1.229764,
+    "lr": 0.0005,
+    "duration_s": 315.096,
+    "vanishing_grad_flag": false,
+    "exploding_grad_flag": true,
+    "constant_pred_flag": false
+  }
+]

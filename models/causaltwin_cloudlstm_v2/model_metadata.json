@@ -1,0 +1,45 @@
+{
+  "model_name": "CausalTwin-CloudLSTM-Attention",
+  "role": "Y_hat(0) observational forecaster",
+  "checkpoint_sha256": "10a24ff82e8b7cf0b3c77e3a02cb1a7d5b27777c9fe76c676f1618a415ade44b",
+  "trainable_parameters": 82609,
+  "best_val_loss": 2261137.7330723424,
+  "best_epoch": 1,
+  "peak_vram_mb": 118.955078125,
+  "training_config": {
+    "context_length": 256,
+    "prediction_horizon": 12,
+    "stride": 12,
+    "hidden_size": 64,
+    "num_layers": 2,
+    "attention_dim": 64,
+    "dropout": 0.2,
+    "bidirectional": false,
+    "batch_size": 32,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "max_epochs": 10,
+    "patience": 3,
+    "grad_clip": 1.0,
+    "seed": 42,
+    "device": "auto",
+    "normalization_mode": "log1p_standard",
+    "use_revin": true,
+    "predict_residual_from_last": true
+  },
+  "dataset_provenance": {
+    "dataset": "RCAEval (rcaeval_step2b_v1, full eligible coverage)",
+    "train_parquet": "data\\processed\\rcaeval\\train\\train_timeseries.parquet",
+    "val_parquet": "data\\processed\\rcaeval\\validation\\validation_timeseries.parquet",
+    "test_parquet": "data\\processed\\rcaeval\\test\\test_timeseries.parquet",
+    "train_sha256": "d6d193a0f233e6b729dbe2ff6220c4ddbb2a1a88fd82b669bfe625b5e03742eb",
+    "val_sha256": "4e337f051da2f12ac5fa9c5431c94ebf8b8ecf039a9d3b49ed071822e659ab53",
+    "test_sha256": "9feead3fb78637cfc71bad1ab823880acf976cb8ebf00b8cb1ee5442a6f0ad46",
+    "excluded_datasets": [
+      "Cloud_Computing_Original",
+      "stage9c_pilot_v1",
+      "stage9c_followup_v1"
+    ]
+  },
+  "eval_verified": false
+}

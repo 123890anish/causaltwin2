@@ -1,0 +1,7 @@
+{
+  "metrics": {
+    "ndcg_at_3": 0.9992,
+    "top1_accuracy": 0.9,
+    "mean_regret": 0.0008
+  }
+}

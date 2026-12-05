@@ -1,0 +1,33 @@
+{
+  "split_key": "scenario_id (from rcaeval_step2b_v1 family_key disjoint split)",
+  "seed": 42,
+  "train_groups": [
+    "re1ob_adservice_delay_1",
+    "re1ob_adservice_delay_2",
+    "re1ob_adservice_delay_3",
+    "re1ob_adservice_delay_4",
+    "re1ob_adservice_delay_5",
+    "re1ob_adservice_disk_1",
+    "re1ob_adservice_disk_2",
+    "re1ob_adservice_disk_3",
+    "re1ob_adservice_disk_4",
+    "re1ob_adservice_disk_5",
+    "re1ob_adservice_loss_1",
+    "re1ob_adservice_loss_2",
+    "re1ob_adservice_loss_3"
+  ],
+  "val_groups": [
+    "re1ob_cartservice_disk_1",
+    "re1ob_cartservice_disk_2",
+    "re1ob_cartservice_disk_3",
+    "re1ob_cartservice_disk_4"
+  ],
+  "test_groups": [
+    "re1ob_cartservice_loss_1",
+    "re1ob_cartservice_loss_2",
+    "re1ob_cartservice_loss_3",
+    "re1ob_cartservice_loss_4",
+    "re1ob_cartservice_loss_5"
+  ],
+  "disjoint_verified": true
+}

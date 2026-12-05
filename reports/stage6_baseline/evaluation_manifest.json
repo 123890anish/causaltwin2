@@ -1,0 +1,72 @@
+{
+  "model_id": "amazon/chronos-2",
+  "chronos_package_version": "2.3.2",
+  "torch_version": "2.14.1+cu130",
+  "cuda_available": true,
+  "gpu_model": "Quadro T1000",
+  "total_vram_mb": 4095.7,
+  "peak_vram_mb": 245.2,
+  "batch_size": 16,
+  "ctx_len": 256,
+  "pred_len": 12,
+  "stride": 12,
+  "sampling_interval_s": 1,
+  "total_windows_evaluated": 1800,
+  "model_load_seconds": 2.098,
+  "eval_seconds": 9.923,
+  "oom_errors": 0,
+  "per_metric_summary": [
+    {
+      "metric_name": "cpu",
+      "unit": "%",
+      "n_windows": 450,
+      "chronos2_mae": 0.2039,
+      "chronos2_rmse": 0.2695,
+      "chronos2_mase": 3.2876,
+      "chronos2_quantile_loss": 0.0752,
+      "naive_mae": 0.2152,
+      "naive_rmse": 0.2839,
+      "naive_mase": 3.4059,
+      "beats_naive_mae": true
+    },
+    {
+      "metric_name": "latency_p50",
+      "unit": "ms",
+      "n_windows": 450,
+      "chronos2_mae": 1.1154,
+      "chronos2_rmse": 1.2854,
+      "chronos2_mase": 31.0452,
+      "chronos2_quantile_loss": 0.4016,
+      "naive_mae": 0.9906,
+      "naive_rmse": 1.2057,
+      "naive_mase": 30.3315,
+      "beats_naive_mae": false
+    },
+    {
+      "metric_name": "latency_p90",
+      "unit": "ms",
+      "n_windows": 450,
+      "chronos2_mae": 3.2949,
+      "chronos2_rmse": 3.9064,
+      "chronos2_mase": 51.8183,
+      "chronos2_quantile_loss": 1.2542,
+      "naive_mae": 2.4582,
+      "naive_rmse": 3.0734,
+      "naive_mase": 51.0877,
+      "beats_naive_mae": false
+    },
+    {
+      "metric_name": "mem",
+      "unit": "MB",
+      "n_windows": 450,
+      "chronos2_mae": 0.0975,
+      "chronos2_rmse": 0.1255,
+      "chronos2_mase": 10.5102,
+      "chronos2_quantile_loss": 0.0388,
+      "naive_mae": 0.0768,
+      "naive_rmse": 0.1116,
+      "naive_mase": 9.4326,
+      "beats_naive_mae": false
+    }
+  ]
+}

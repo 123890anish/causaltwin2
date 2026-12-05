@@ -1,0 +1,95 @@
+services:
+  postgres-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: causaltwin
+      POSTGRES_PASSWORD: causaltwin_stage9_local
+      POSTGRES_DB: causaltwin_testbed
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U causaltwin -d causaltwin_testbed"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - stage9-net
+
+  worker-service:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    command: ["python", "worker_service.py"]
+    environment:
+      PORT: "8081"
+      DB_HOST: "postgres-db"
+      DB_PORT: "5432"
+      DB_NAME: "causaltwin_testbed"
+      DB_USER: "causaltwin"
+      DB_PASSWORD: "causaltwin_stage9_local"
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    networks:
+      - stage9-net
+
+  api-gateway:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    command: ["python", "api_gateway.py"]
+    ports:
+      - "127.0.0.1:8090:8080"
+    environment:
+      PORT: "8080"
+      WORKER_URL: "http://worker-service:8081"
+    depends_on:
+      worker-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    networks:
+      - stage9-net
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api-gateway
+      - worker-service
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    networks:
+      - stage9-net
+
+networks:
+  stage9-net:
+    driver: bridge

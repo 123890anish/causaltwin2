@@ -1,0 +1,107 @@
+{
+  "base_model": "amazon/chronos-2",
+  "chronos_version": "2.3.2",
+  "seed": 42,
+  "lora_config": {
+    "r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.05
+  },
+  "batch_size": 1,
+  "learning_rate": 1e-05,
+  "steps_completed": 100,
+  "ctx_len": 256,
+  "pred_len": 12,
+  "train_windows_count": 1200,
+  "val_windows_count": 1800,
+  "gpu_model": "Quadro T1000",
+  "peak_vram_mb": 727.2,
+  "total_vram_mb": 4095.7,
+  "train_seconds": 36.565,
+  "oom_errors": 0,
+  "checkpoint_dir": "C:/Users/DELL/Desktop/projects/CausalTwin/models/causaltwin_chronos2_lora_pilot",
+  "log_history": [
+    {
+      "epoch": 1.0,
+      "grad_norm": 23.618791580200195,
+      "learning_rate": 1.0000000000000001e-07,
+      "loss": 4.458738098144531,
+      "step": 100
+    },
+    {
+      "epoch": 1.0,
+      "eval_loss": 4.242288112640381,
+      "eval_runtime": 12.0799,
+      "eval_samples_per_second": 16.556,
+      "eval_steps_per_second": 16.556,
+      "step": 100
+    }
+  ],
+  "stage7_classification": "MIXED RESULTS",
+  "comparison": [
+    {
+      "metric_name": "cpu",
+      "unit": "%",
+      "n_windows": 450,
+      "baseline_mae": 0.1663,
+      "lora_mae": 0.1654,
+      "naive_mae": 0.2017,
+      "baseline_rmse": 0.2342,
+      "lora_rmse": 0.2331,
+      "naive_rmse": 0.2742,
+      "baseline_ql": 0.0618,
+      "lora_ql": 0.0617,
+      "lora_beats_baseline_mae": true,
+      "lora_beats_baseline_rmse": true,
+      "lora_beats_naive_mae": true
+    },
+    {
+      "metric_name": "latency_p50",
+      "unit": "ms",
+      "n_windows": 450,
+      "baseline_mae": 0.8185,
+      "lora_mae": 0.8202,
+      "naive_mae": 0.7835,
+      "baseline_rmse": 1.0743,
+      "lora_rmse": 1.0791,
+      "naive_rmse": 1.1326,
+      "baseline_ql": 0.3001,
+      "lora_ql": 0.3006,
+      "lora_beats_baseline_mae": false,
+      "lora_beats_baseline_rmse": false,
+      "lora_beats_naive_mae": false
+    },
+    {
+      "metric_name": "latency_p90",
+      "unit": "ms",
+      "n_windows": 450,
+      "baseline_mae": 3.1624,
+      "lora_mae": 3.1815,
+      "naive_mae": 3.5015,
+      "baseline_rmse": 4.0265,
+      "lora_rmse": 4.0406,
+      "naive_rmse": 4.4225,
+      "baseline_ql": 1.2497,
+      "lora_ql": 1.2537,
+      "lora_beats_baseline_mae": false,
+      "lora_beats_baseline_rmse": false,
+      "lora_beats_naive_mae": true
+    },
+    {
+      "metric_name": "mem",
+      "unit": "MB",
+      "n_windows": 450,
+      "baseline_mae": 0.1349,
+      "lora_mae": 0.1328,
+      "naive_mae": 0.0838,
+      "baseline_rmse": 0.1581,
+      "lora_rmse": 0.1544,
+      "naive_rmse": 0.1082,
+      "baseline_ql": 0.0687,
+      "lora_ql": 0.0678,
+      "lora_beats_baseline_mae": true,
+      "lora_beats_baseline_rmse": true,
+      "lora_beats_naive_mae": false
+    }
+  ]
+}

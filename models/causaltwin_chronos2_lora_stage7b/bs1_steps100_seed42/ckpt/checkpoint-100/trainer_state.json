@@ -1,0 +1,49 @@
+{
+  "best_global_step": 100,
+  "best_metric": 4.2418107986450195,
+  "best_model_checkpoint": "C:\\Users\\DELL\\Desktop\\projects\\CausalTwin\\models\\causaltwin_chronos2_lora_stage7b\\bs1_steps100_seed42\\ckpt\\checkpoint-100",
+  "epoch": 1.0,
+  "eval_steps": 100,
+  "global_step": 100,
+  "is_hyper_param_search": false,
+  "is_local_process_zero": true,
+  "is_world_process_zero": true,
+  "log_history": [
+    {
+      "epoch": 1.0,
+      "grad_norm": 23.490299224853516,
+      "learning_rate": 1.0000000000000001e-07,
+      "loss": 4.4582083129882815,
+      "step": 100
+    },
+    {
+      "epoch": 1.0,
+      "eval_loss": 4.2418107986450195,
+      "eval_runtime": 13.3671,
+      "eval_samples_per_second": 14.962,
+      "eval_steps_per_second": 14.962,
+      "step": 100
+    }
+  ],
+  "logging_steps": 100,
+  "max_steps": 100,
+  "num_input_tokens_seen": 0,
+  "num_train_epochs": 9223372036854775807,
+  "save_steps": 100,
+  "stateful_callbacks": {
+    "TrainerControl": {
+      "args": {
+        "should_epoch_stop": false,
+        "should_evaluate": false,
+        "should_log": false,
+        "should_save": true,
+        "should_training_stop": true
+      },
+      "attributes": {}
+    }
+  },
+  "total_flos": 0.0,
+  "train_batch_size": 1,
+  "trial_name": null,
+  "trial_params": null
+}

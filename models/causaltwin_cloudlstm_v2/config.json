@@ -1,0 +1,18 @@
+{
+  "input_dim": 4,
+  "output_dim": 4,
+  "target_features": [
+    "cpu",
+    "mem",
+    "latency_p50",
+    "latency_p90"
+  ],
+  "context_length": 256,
+  "prediction_horizon": 12,
+  "hidden_size": 64,
+  "num_layers": 2,
+  "attention_dim": 64,
+  "dropout": 0.2,
+  "bidirectional": false,
+  "predict_residual_from_last": true
+}
