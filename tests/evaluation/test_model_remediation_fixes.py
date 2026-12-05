@@ -32,19 +32,38 @@ from chronous.counterfactual_effect import (
     verify_residual_checkpoint,
 )
 from chronous.dataset import (
+    _extract_metric_records_from_json,
+    audit_dataset_quality_and_actions,
     build_validated_intervention_dataset,
     compute_dataset_hash,
     compute_provenance_hashes,
     validate_action_boundary_change,
     validate_chronos_dataset_provenance,
 )
-from chronous.evaluate import run_chronos_ablation_experiments
+from chronous.evaluate import (
+    action_sensitivity_check,
+    estimate_required_intervention_pairs,
+    evaluate_paired_intervention_effects,
+    rank_interventions_for_decision_layer,
+    run_chronos_ablation_experiments,
+    verify_chronos_model_artifact,
+)
 from chronous.schemas import (
+    ACTIONS,
     DatasetPurpose,
     InterventionEpisodeRecord,
+    ModelingTask,
     PRED_LEN,
     QUANTILES,
     TARGETS,
+    compute_window_durations,
+    validate_canonical_target_schema,
+)
+from chronous.train import save_versioned_model
+from chronous.windows import (
+    build_chronos_inputs,
+    validate_intervention_horizon_sufficiency,
+    validate_window_configuration,
 )
 from NNR.checkpoint import (
     NNRCheckpointError,
@@ -202,8 +221,131 @@ def test_cloudlstm_observational_provider_discloses_unavailable_metrics(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Chronos-2 remediation tests
+# Step 2: Chronos-2 remediation tests (Problem 2 Changes 1–6)
 # ---------------------------------------------------------------------------
+
+
+def test_chronos_canonical_schema_rejects_p95_and_computes_window_durations() -> None:
+    contract = validate_canonical_target_schema(TARGETS)
+    assert contract["primary_latency_target"] == "latency_p90"
+    assert contract["units"]["latency_p90"] == "ms"
+    assert contract["units"]["rps"] == "req/s"
+
+    with pytest.raises(ValueError, match="P95"):
+        validate_canonical_target_schema(["cpu", "mem", "latency_p95", "error_rate", "rps"])
+
+    dur_5s = compute_window_durations(ctx_len=192, pred_len=24, freq="5s")
+    assert dur_5s["context_duration_minutes"] == 16.0
+    assert dur_5s["prediction_duration_minutes"] == 2.0
+
+    dur_60s = compute_window_durations(ctx_len=192, pred_len=24, freq="60s")
+    assert dur_60s["context_duration_minutes"] == 192.0
+    assert dur_60s["prediction_duration_minutes"] == 24.0
+
+
+def test_chronos_loader_never_fabricates_actions_or_zero_fills_missing_and_audits_quality() -> None:
+    payload = [
+        {
+            "timestamp": "2026-12-01T00:00:00Z",
+            "cpu_usage": 45.0,
+            "memory_usage": 256.0,
+            "latency_p50_ms": 20.0,
+            "latency_p90_ms": 48.0,
+            "error_count": 3.0,
+            "request_count": 150.0,
+            "network_rx": 99999.0,  # Must NOT be mapped to rps
+        },
+        {
+            "timestamp": "2026-12-01T00:00:05Z",
+            "cpu_usage": 50.0,
+            "memory_usage": 260.0,
+            "latency_p50_ms": 22.0,
+            # latency_p90_ms missing on row 2 -> must remain NaN, not copied from P50 or zero-filled
+        },
+    ]
+    rows = _extract_metric_records_from_json(payload, source_id="ep_cw_1")
+    assert len(rows) == 2
+    assert math.isclose(rows[0]["error_rate"], 2.0, abs_tol=1e-6)  # 3 / 150 * 100 = 2.0%
+    assert math.isnan(rows[0]["rps"])  # network_rx was not substituted for rps
+    assert math.isnan(rows[0]["replicas"])
+    assert math.isnan(rows[0]["cpu_limit"])
+    assert math.isnan(rows[0]["mem_limit"])
+    assert math.isnan(rows[0]["fault_active"])
+    assert math.isnan(rows[1]["latency_p90"])
+    assert math.isnan(rows[1]["error_rate"])
+
+    df = pd.DataFrame(rows)
+    df["rps"] = [120.0, 125.0]
+    df["error_rate"] = [0.0, 0.0]  # Constant zero across all rows -> marked unavailable
+    df["replicas"] = [2.0, 2.0]  # Constant action -> ineligible_no_observed_variation
+    quality = audit_dataset_quality_and_actions(df)
+    assert quality["actions_audit"]["replicas"]["training_eligibility"] == "ineligible_no_observed_variation"
+    assert quality["actions_audit"]["cpu_limit"]["training_eligibility"] == "ineligible_unmeasured"
+    assert quality["eligible_for_intervention_training"] is False
+    assert quality["error_rate_available"] is False
+    assert quality["targets_audit"]["error_rate"]["status"] == "unavailable_constant_zero"
+
+
+def test_chronos_window_validation_and_intervention_horizon_sufficiency() -> None:
+    # Stage 9C 4 pre-intervention / 8 post-intervention steps cannot satisfy a 192/24 model
+    short_Stage9c = validate_intervention_horizon_sufficiency(
+        pre_intervention_steps=4,
+        post_intervention_steps=8,
+        model_ctx_len=192,
+        model_pred_len=24,
+        freq="5s",
+    )
+    assert short_Stage9c["passed"] is False
+    assert short_Stage9c["padding_prohibited"] is True
+    assert any("pre_intervention_steps_insufficient" in issue for issue in short_Stage9c["issues"])
+
+    matched = validate_intervention_horizon_sufficiency(
+        pre_intervention_steps=16,
+        post_intervention_steps=12,
+        model_ctx_len=16,
+        model_pred_len=12,
+        freq="5s",
+    )
+    assert matched["passed"] is True
+
+    # Build a 30-step series at 5s intervals; verify validate_window_configuration passes for 16+8
+    base_ts = pd.Timestamp("2026-12-01T00:00:00Z")
+    rows = []
+    for i in range(30):
+        rows.append(
+            {
+                "item_id": "ep1::svc",
+                "episode_id": "ep1",
+                "service": "svc",
+                "timestamp": base_ts + pd.Timedelta(seconds=5 * i),
+                "cpu": 40.0 + i * 0.2,
+                "mem": 256.0,
+                "latency_p50": 15.0,
+                "latency_p90": 35.0,
+                "error_rate": float("nan"),
+                "rps": 100.0,
+                "replicas": float("nan"),
+                "cpu_limit": float("nan"),
+                "mem_limit": float("nan"),
+                "fault_active": float("nan"),
+            }
+        )
+    df = pd.DataFrame(rows)
+    w_ok = validate_window_configuration(df, ctx_len=16, pred_len=8, freq="5s")
+    assert w_ok["passed"] is True
+    assert w_ok["window_durations"]["context_duration_seconds"] == 80.0
+
+    # In OBSERVATIONAL_FORECASTING mode, unmeasured NaN action columns are omitted cleanly
+    inputs = build_chronos_inputs(
+        df,
+        ctx_len=16,
+        pred_len=8,
+        freq="5s",
+        windows_per_series=2,
+        modeling_task=ModelingTask.OBSERVATIONAL_FORECASTING.value,
+    )
+    assert len(inputs) == 2
+    assert inputs[0]["past_covariates"] == {}
 
 
 def test_chronos_content_hash_changes_on_single_cell_edit_and_provenance_bundle(tmp_path: Path) -> None:
@@ -224,7 +366,7 @@ def test_chronos_content_hash_changes_on_single_cell_edit_and_provenance_bundle(
     src_file = tmp_path / "source.csv"
     src_file.write_text("a,b\n1,2\n", encoding="utf-8")
     bundle = compute_provenance_hashes(
-        source_paths=[src_file],
+        source_files=[src_file],
         cleaned_df=df1,
         split_manifest={"passed": True, "splits": {"train": ["ep_1"]}},
         training_config={"epochs": 1},
@@ -243,31 +385,61 @@ def test_chronos_content_hash_changes_on_single_cell_edit_and_provenance_bundle(
 def test_chronos_action_boundary_validation_and_dataset_purpose_isolation(tmp_path: Path) -> None:
     rec_invalid = InterventionEpisodeRecord(
         episode_id="ep_no_change",
-        service="worker",
-        action_type="replica_scaling",
-        pre_action={"replicas": 2.0, "cpu_limit": 1.0},
-        post_action={"replicas": 2.0, "cpu_limit": 1.0},
-        action_timestamp="2026-12-01T00:01:00Z",
-        pre_window_metrics={"cpu": 70.0, "latency_p50": 50.0, "latency_p90": 90.0},
-        post_window_metrics={"cpu": 70.0, "latency_p50": 50.0, "latency_p90": 90.0},
+        pair_id="pair_0",
+        scenario_id="replica_scaling",
+        service_id="worker",
+        timestamp="2026-12-01T00:01:00Z",
+        control_action={"replicas": 2.0, "cpu_limit": 1.0},
+        treatment_action={"replicas": 2.0, "cpu_limit": 1.0},
+        pre_intervention_telemetry={
+            "cpu": [70.0, 71.0],
+            "mem": [256.0, 256.0],
+            "latency_p50": [50.0, 50.0],
+            "latency_p90": [90.0, 90.0],
+            "rps": [100.0, 100.0],
+        },
+        post_intervention_telemetry={
+            "cpu": [70.0, 71.0],
+            "mem": [256.0, 256.0],
+            "latency_p50": [50.0, 50.0],
+            "latency_p90": [90.0, 90.0],
+            "rps": [100.0, 100.0],
+        },
+        sampling_interval=5.0,
+        outcome_metrics={"delta_latency_p90": 0.0},
     )
-    ok, _ = validate_action_boundary_change(rec_invalid)
-    assert ok is False
+    res_invalid = validate_action_boundary_change(rec_invalid)
+    assert res_invalid["passed"] is False
 
     rec_valid = InterventionEpisodeRecord(
         episode_id="ep_real_scale",
-        service="worker",
-        action_type="replica_scaling",
-        pre_action={"replicas": 2.0, "cpu_limit": 1.0},
-        post_action={"replicas": 4.0, "cpu_limit": 1.0},
-        action_timestamp="2026-12-01T00:01:00Z",
-        pre_window_metrics={"cpu": 80.0, "latency_p50": 60.0, "latency_p90": 110.0},
-        post_window_metrics={"cpu": 42.0, "latency_p50": 35.0, "latency_p90": 65.0},
+        pair_id="pair_1",
+        scenario_id="replica_scaling",
+        service_id="worker",
+        timestamp="2026-12-01T00:01:00Z",
+        control_action={"replicas": 2.0, "cpu_limit": 1.0},
+        treatment_action={"replicas": 4.0, "cpu_limit": 1.0},
+        pre_intervention_telemetry={
+            "cpu": [80.0, 82.0],
+            "mem": [256.0, 256.0],
+            "latency_p50": [60.0, 61.0],
+            "latency_p90": [110.0, 112.0],
+            "rps": [120.0, 121.0],
+        },
+        post_intervention_telemetry={
+            "cpu": [42.0, 41.0],
+            "mem": [256.0, 256.0],
+            "latency_p50": [35.0, 34.0],
+            "latency_p90": [65.0, 64.0],
+            "rps": [120.0, 121.0],
+        },
+        sampling_interval=5.0,
+        outcome_metrics={"delta_latency_p90": -46.5},
     )
-    ds = build_validated_intervention_dataset([rec_invalid, rec_valid])
-    assert ds["dataset_purpose"] == DatasetPurpose.VALIDATED_INTERVENTION.value
-    assert ds["valid_count"] == 1
-    assert ds["rejected_count"] == 1
+    _df_int, ds_report = build_validated_intervention_dataset([rec_invalid, rec_valid])
+    assert ds_report["dataset_purpose"] == DatasetPurpose.VALIDATED_INTERVENTION.value
+    assert ds_report["accepted_episode_count"] == 1
+    assert ds_report["rejected_episode_count"] == 1
 
     # Observational datasets must be blocked for intervention learning
     obs_root = tmp_path / "obs_ds"
@@ -287,6 +459,121 @@ def test_chronos_action_boundary_validation_and_dataset_purpose_isolation(tmp_pa
     )
     assert ok_int is False
     assert "intervention_learning_rejected" in reason_int
+
+
+def test_chronos_paired_intervention_effect_validation_and_power_estimate() -> None:
+    power = estimate_required_intervention_pairs(effect_size_cohens_d=0.8)
+    assert power["minimum_pairs_per_category_floor"] == 3
+    assert power["floor_establishes_statistical_significance"] is False
+    assert power["recommended_pairs_per_category_for_80pct_power"] >= 10
+
+    pairs = []
+    for idx in range(6):
+        cat = "replica_scaling" if idx < 3 else "cpu_limit_scaling"
+        actual_lat_effect = -30.0 - idx * 2.0
+        pairs.append(
+            {
+                "pair_id": f"pair_{idx}",
+                "category": cat,
+                "treatment_pre": {"cpu": [80.0, 80.0], "latency_p90": [120.0, 120.0], "rps": [100.0, 100.0]},
+                "treatment_post": {
+                    "cpu": [45.0, 45.0],
+                    "latency_p90": [120.0 + actual_lat_effect, 120.0 + actual_lat_effect],
+                    "rps": [105.0, 105.0],
+                },
+                "control_pre": {"cpu": [80.0, 80.0], "latency_p90": [120.0, 120.0], "rps": [100.0, 100.0]},
+                "control_post": {"cpu": [80.0, 80.0], "latency_p90": [120.0, 120.0], "rps": [100.0, 100.0]},
+                "predicted_treatment_post": {
+                    "cpu": [46.0, 46.0],
+                    "latency_p90": [120.0 + actual_lat_effect + 1.5, 120.0 + actual_lat_effect + 1.5],
+                    "rps": [104.5, 104.5],
+                },
+                "predicted_control_post": {
+                    "cpu": [80.0, 80.0],
+                    "latency_p90": [120.0, 120.0],
+                    "rps": [100.0, 100.0],
+                },
+                "predicted_effect_q10": {"cpu": -42.0, "latency_p90": actual_lat_effect - 8.0, "rps": 2.0},
+                "predicted_effect_q90": {"cpu": -28.0, "latency_p90": actual_lat_effect + 8.0, "rps": 8.0},
+            }
+        )
+
+    report = evaluate_paired_intervention_effects(
+        pairs,
+        targets=("cpu", "latency_p90", "rps"),
+        min_pairs_per_category=3,
+    )
+    assert report["independent_pair_count"] == 6
+    assert report["beats_zero_effect_baseline"] is True
+    assert report["beats_persistence_forecast"] is True
+    assert report["macro_direction_accuracy"] == 1.0
+    assert report["macro_interval_coverage"] == 1.0
+    assert report["generalization"]["meets_basic_category_floor"] is True
+    assert report["intervention_verified"] is True
+
+    # Overlapping train/val pair IDs must fail generalization & block intervention_verified
+    leaked = evaluate_paired_intervention_effects(
+        pairs,
+        targets=("cpu", "latency_p90", "rps"),
+        min_pairs_per_category=3,
+        train_pair_ids=["pair_0"],
+    )
+    assert leaked["generalization"]["no_train_eval_leakage"] is False
+    assert leaked["intervention_verified"] is False
+
+
+def test_chronos_checkpoint_verification_separates_forecast_and_intervention_verified(tmp_path: Path) -> None:
+    class _DummyPipe:
+        def save_pretrained(self, path: str) -> None:
+            Path(path).mkdir(parents=True, exist_ok=True)
+            (Path(path) / "config.json").write_text("{}", encoding="utf-8")
+
+    # Protected v1 checkpoint cannot be overwritten
+    with pytest.raises(ValueError, match="Refusing to overwrite protected"):
+        save_versioned_model(
+            _DummyPipe(),
+            tmp_path / "causaltwin_chronos2_lora_v1",
+            metrics={},
+            data_hash="a" * 64,
+        )
+
+    out_dir = tmp_path / "causaltwin_chronos2_lora_v2_test"
+    save_versioned_model(
+        _DummyPipe(),
+        out_dir,
+        metrics={
+            "episode_count": 12,
+            "training_only_normalization_verified": True,
+            "ablation_experiments": {
+                "experiment_c_lora_finetuned": {"beats_naive_persistence": True}
+            },
+        },
+        data_hash="b" * 64,
+        freq="60s",
+        modeling_task=ModelingTask.OBSERVATIONAL_FORECASTING.value,
+        forecast_verified=True,
+        intervention_verified=True,  # Must be forced False for observational_forecasting!
+        extra_metadata={
+            "dataset_provenance_verified": True,
+            "training_eligible": True,
+            "group_split_audit_passed": True,
+        },
+    )
+    ver = verify_chronos_model_artifact(out_dir)
+    assert ver["metadata"]["freq"] == "60s"
+    assert ver["metadata"]["window_durations"]["context_duration_minutes"] == 192.0
+    assert ver["forecast_verified"] is True
+    assert ver["intervention_verified"] is False
+    assert ver["deployment_status"] == "UNVERIFIED_EXPERIMENT_ARTIFACT"
+
+    # Decision layer ranking blocks when require_verified_intervention_model=True and intervention_verified=False
+    with pytest.raises(ValueError, match="intervention_verified=True"):
+        rank_interventions_for_decision_layer(
+            {"scale_up": np.ones((len(TARGETS), len(QUANTILES), PRED_LEN), dtype="float32")},
+            {"scale_up": {"replicas": 4.0}},
+            require_verified_intervention_model=True,
+            intervention_verified=False,
+        )
 
 
 def test_chronos_ablation_runner_compares_experiments_abc() -> None:
@@ -327,6 +614,9 @@ def test_chronos_ablation_runner_compares_experiments_abc() -> None:
     assert "experiment_c_lora_finetuned" in ablation
     assert "naive_persistence" in ablation
     assert "beats_naive_persistence" in ablation["experiment_c_lora_finetuned"]
+    sens = action_sensitivity_check(_Pipe(1.0), items[0], {"no_action": {"replicas": 2.0}, "scale_up": {"replicas": 4.0}})
+    assert sens["covariate_perturbation_check_only"] is True
+    assert sens["establishes_causal_accuracy"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -557,3 +847,121 @@ def test_logfire_record_model_inference_span_emits_required_fields() -> None:
         assert required_field in payload
     assert payload["approved_for_recommendation"] is False
     mock_info.assert_called_once()
+
+
+def test_external_datasynthis_tesla_lstm_checkpoint_rejected_and_cloudlstm_v2_diagnosed(tmp_path: Path) -> None:
+    from causaltwin.cloudlstm.evaluate import (
+        diagnose_cloudlstm_v2_vs_persistence,
+        verify_cloudlstm_checkpoint,
+    )
+    from causaltwin.cloudlstm.train import (
+        load_cloudlstm_checkpoint,
+        validate_cloudlstm_checkpoint_compatibility,
+    )
+
+    ext_dir = tmp_path / "DataSynthis_ML_JobTask"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "pytorch_model.bin").write_bytes(b"fake_tesla_weights")
+    (ext_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "input_dim": 10,
+                "seq_length": 60,
+                "output_dim": 1,
+                "features": ["Open", "High", "Low", "Close", "Volume", "SMA", "EMA", "RSI", "MACD", "TSLA"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    compat = validate_cloudlstm_checkpoint_compatibility(ext_dir)
+    assert compat["compatible"] is False
+    assert any("DataSynthis_ML_JobTask" in msg or "stock-price" in msg for msg in compat["issues"])
+
+    gate = verify_cloudlstm_checkpoint(ext_dir)
+    assert gate["eval_verified"] is False
+    with pytest.raises(ValueError, match="Incompatible LSTM checkpoint rejected"):
+        load_cloudlstm_checkpoint(ext_dir)
+
+    diag = diagnose_cloudlstm_v2_vs_persistence("models/causaltwin_cloudlstm_v2")
+    assert diag["beats_naive_persistence"] is False
+    assert set(diag["worse_metrics"]) == {"cpu", "mem", "latency_p50", "latency_p90"}
+    assert diag["training_stability_summary"]["max_grad_norm"] > 40000.0
+    assert any("revin_near_zero_std_gradient_explosion" in c for c in diag["isolated_root_causes"])
+    assert any("log1p_inverse_tail_amplification" in c for c in diag["isolated_root_causes"])
+
+
+def test_priority_diagnostics_and_cross_layer_integration_gate() -> None:
+    from chronous.counterfactual_effect import audit_counterfactual_mechanistic_and_evidence_readiness
+    from chronous.evaluate import diagnose_chronos_schema_and_conditioning
+    from explanation.report_builder import build_report
+    from explanation.schemas import (
+        CausalEvidence,
+        EvidenceBundle,
+        ForecastEvidence,
+        InterventionEvidence,
+        OptimizationEvidence,
+    )
+    from NNR.verification import verify_cross_layer_model_readiness
+
+    chronos_diag = diagnose_chronos_schema_and_conditioning(
+        eval_context_len=4,
+        eval_pred_len=24,
+        dataset_columns=["cpu", "mem", "latency_p50", "latency_p95", "rps", "error_rate"],
+        covariate_series={"replicas": [2.0, 2.0, 2.0], "cpu_limit": [1.0, 1.0, 1.0], "mem_limit": [512.0, 512.0, 512.0]},
+    )
+    assert chronos_diag["schema_aligned"] is False
+    assert chronos_diag["approved_for_intervention_decisions"] is False
+    assert any("latency_p95" in d for d in chronos_diag["schema_differences"])
+    assert any("context window mismatch" in d for d in chronos_diag["schema_differences"])
+
+    cf_audit = audit_counterfactual_mechanistic_and_evidence_readiness()
+    assert cf_audit["mechanistic_assumptions_verified"] is True
+    assert cf_audit["residual_active"] is False
+    assert cf_audit["active_fallback"] == "ZeroResidualEffectModel"
+    assert cf_audit["approved_for_recommendation"] is False
+
+    readiness = verify_cross_layer_model_readiness()
+    assert readiness["priority_5_external_lstm_checkpoint"]["blocked_from_use"] is True
+    assert readiness["recommendation_layer_unlocked"] is False
+    assert readiness["explanation_layer_fully_verified"] is False
+
+    # Unverified ranker must prevent explanation report from claiming evidence_available
+    bundle = EvidenceBundle(
+        causal=CausalEvidence(
+            root_cause_metric="cpu",
+            affected_service="worker",
+            causal_path=["api", "worker"],
+            relationship="lag=1",
+            p_value=0.001,
+        ),
+        intervention=InterventionEvidence(
+            action="replica_scaling",
+            outcome_metric="latency_p90",
+            estimated_effect=-25.0,
+            confidence_interval=(-35.0, -15.0),
+            estimand="backdoor",
+            refutations={"placebo": {"passed": True, "p_value": 0.5}},
+        ),
+        forecast=ForecastEvidence(
+            metrics=["latency_p99"],
+            quantile_levels=[0.1, 0.5, 0.9],
+            baseline={"latency_p99": {"p50": [150.0, 150.0]}},
+            intervention={"latency_p99": {"p50": [120.0, 120.0]}},
+            horizon=2,
+            model_version="chronos2_v2",
+            eval_verified=True,
+        ),
+        optimization=OptimizationEvidence(
+            selected_action="replica_scaling",
+            action_type="replica_scaling",
+            utility_score=0.8,
+            status="SELECTED",
+        ),
+        audit={"ranker_eval_verified": False},
+    )
+    report = build_report(bundle, "dec_unverified_ranker")
+    assert report["explanation_status"] == "partial_evidence"
+    assert report["execution_status"] == "blocked_by_safety_controls"
+    assert "Ranker model evaluation is not verified." in report["evidence_gaps"]
+

@@ -62,6 +62,9 @@ class CanonicalIntervention(str, Enum):
         return self in VALIDATED_EVIDENCE_CATEGORIES
 
 
+InterventionType = CanonicalIntervention
+
+
 VALIDATED_EVIDENCE_CATEGORIES = frozenset(
     {
         CanonicalIntervention.REPLICA_SCALING,

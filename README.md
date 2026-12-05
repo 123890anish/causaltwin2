@@ -1,69 +1,76 @@
-# CausalTwin — Starter Full-Stack Dashboard
+# CausalTwin (casualtwin2) — Qwen3-1.7B & 9-Criterion MCDA Decision Engine
 
-Phase 1 foundation for **CausalTwin**, featuring a React (Vite) frontend, Django (ASGI) backend with JWT auth, a fast chunked/cached `data_pipeline/`, shared `pydantic-settings` configuration, and Pydantic Logfire observability.
+Cloud microservices observability, root-cause hypothesis generation, isolated Docker testbed verification, and deterministic **Multi-Criteria Decision Analysis (MCDA)** intervention selection powered by **`Qwen/Qwen3-1.7B`**.
 
-> **Note:** The Chatbot and LSTM-RNN + SCM + Transformer models are intentionally stubbed behind `/api/chat/health/` and `/api/chat/query/` for Phase 2.
-
-## Project Structure
+## Active Architecture
 
 ```text
-CausalTwin/
-├── config/                  # Shared pydantic-settings & Logfire observability
-│   ├── settings.py
-│   └── logging.py
-├── data_pipeline/           # Fast chunked/cached sample telemetry pipeline
-│   ├── schemas.py
-│   ├── ingest.py
-│   ├── preprocess.py
-│   ├── cache.py
-│   └── runner.py
-├── backend/                 # Django ASGI project
-│   ├── manage.py
-│   ├── config/              # Django settings, urls, asgi, wsgi
-│   ├── accounts/            # Register, JWT login/refresh, /api/auth/me/
-│   ├── dashboard/           # /api/dashboard/summary/, /metrics/, /pipeline/refresh/
-│   └── chat/                # Stubbed /api/chat/health/ & /api/chat/query/
-├── frontend/                # React + Vite dashboard UI
-│   ├── package.json
-│   ├── vite.config.js
-│   └── src/
-├── pyproject.toml
-└── .env.example
+Test Case + Microservice Telemetry
+        │
+        ▼
+Telemetry & Context Analyzer (data_pipeline/workflow.py)
+        │
+        ▼
+Pretrained Qwen3 (Qwen/Qwen3-1.7B) Multi-Candidate Generator (transformer/qwen_runner.py)
+        │
+        ▼
+Centralized Candidate Validation Engine (transformer/schemas.py)
+  ├─ Enforces explicit units (ms, %, MB, ratio, rps, USD/hr) & provenance basis
+  ├─ Rejects missing-value zero-filling (basis="missing" requires value=None)
+  ├─ Rejects hallucinated LLM selections/measurements
+  └─ Enforces operational resource limits, prerequisites, and reversible rollback plans
+        │
+        ▼
+Experimental Verification on Docker Testbed (validation/docker_runner.py)
+  ├─ Baseline metrics → Apply intervention → Post-intervention metrics
+  ├─ Multi-trial directional & variance consistency checks
+  └─ Guaranteed environment restoration (rollback) & JSONL reproducibility store
+        │
+        ▼
+9-Criterion Deterministic MCDA Ranking & Selection (optimization/optimizer.py)
+  ├─ Criteria: latency_improvement, cpu_utilization_improvement, memory_impact,
+  │            error_rate_impact, throughput_improvement, resource_consumption,
+  │            execution_risk, evidence_strength, rollback_feasibility
+  ├─ Deterministic tie-breaking: Evidence Strength → Lower Risk → Lower Cost → Rollback → ID
+  └─ Output: Exactly one SELECTED validated solution or NO_VALIDATED_SOLUTION
 ```
 
-## Local Run Commands
+## Model Registry & Legacy Archiving Status
 
-### 1. Backend (Django ASGI + uv)
+| Component | Module | Active Pipeline Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **Qwen3-1.7B** | `transformer/qwen_runner.py` | **ACTIVE** | Generates multiple root-cause hypotheses & structured candidate solutions |
+| **9-Criterion MCDA** | `optimization/optimizer.py` | **ACTIVE** | Deterministic multi-criteria evaluation, ranking, and tie-breaking |
+| **Counterfactual Effect Predictor** | `chronous/counterfactual_effect.py` | **ACTIVE (Mechanistic Only)** | Used only where mechanistic calculations are backed by valid real telemetry; `ZeroResidualEffectModel` fallback preserved |
+| **CloudLSTM (v1 & v2)** | `causaltwin/cloudlstm/` | `ARCHIVED_INACTIVE` | Preserved for audit (`pipeline_audit.py`); not used in active recommendation flow |
+| **Chronos-2 LoRA** | `chronous/` | `ARCHIVED_INACTIVE` | Preserved for offline research; not used in active recommendation flow |
+| **NNR UtilityMLP (v1 & v2)** | `NNR/` | `DISABLED_ARCHIVED_AWAITING_VALIDATED_DATA` | Checkpoint verification gates preserved; replaced by MCDA in active ranking |
 
-```powershell
-cd c:\Users\DELL\Desktop\projects\CausalTwin
-copy .env.example .env
+## Candidate Lifecycle Status Labels
 
-# Install Python dependencies into .venv
-uv sync
+Every generated candidate solution is tracked using explicit status labels:
+- `GENERATED`
+- `VALIDATION_FAILED`
+- `SAFE_TO_TEST`
+- `EXPERIMENT_RUNNING`
+- `EXPERIMENT_FAILED`
+- `MEASURED`
+- `UNVERIFIED`
+- `SELECTED`
+- `REJECTED`
+- `NO_VALIDATED_SOLUTION`
 
-# Run database migrations
-uv run python backend/manage.py migrate
+## Running & Testing
 
-# Start Django ASGI server with Uvicorn
-uv run uvicorn config.asgi:application --app-dir backend --reload --host 127.0.0.1 --port 8000
+### 1. Execute the Phase 9 Evaluation & End-to-End Test Suite
+
+```bash
+python3 -m unittest discover -s tests/evaluation -p "test_qwen3_mcda_pipeline.py" -v
 ```
 
-### 2. Run Backend Tests
+### 2. Build & Start the Full-Stack Application
 
-```powershell
-cd c:\Users\DELL\Desktop\projects\CausalTwin
-uv run pytest
+```bash
+npm run build
+npm start
 ```
-
-### 3. Frontend (React + Vite)
-
-Requires Node.js 18+ and npm.
-
-```powershell
-cd c:\Users\DELL\Desktop\projects\CausalTwin\frontend
-npm install
-npm run dev
-```
-
-Open http://localhost:5173 in your browser.

@@ -249,6 +249,15 @@ def evaluate_cloudlstm_checkpoint(
         )
         for name, pred in all_preds.items()
     }
+    per_service_scores = compute_per_service_evaluation(
+        y_te,
+        all_preds["cloudlstm"],
+        all_preds["naive_persistence"],
+        shared_mask.astype(np.float32),
+        scaler,
+        model.config.target_features,
+        win_meta,
+    )
 
     return {
         "checkpoint_dir": str(checkpoint_dir),
@@ -257,11 +266,157 @@ def evaluate_cloudlstm_checkpoint(
         "inference_latency_s": round(latency_s, 4),
         "device": device,
         "models": model_scores,
+        "per_service": per_service_scores,
         "beats_naive_persistence": bool(
             model_scores["cloudlstm"]["macro_nmae_std"] <= model_scores["naive_persistence"]["macro_nmae_std"]
         ),
         "metadata_sha256": metadata.get("checkpoint_sha256"),
         "numerical_audit": numerical_audit,
+    }
+
+
+def compute_per_service_evaluation(
+    y_true: np.ndarray,
+    y_pred_lstm: np.ndarray,
+    y_pred_persistence: np.ndarray,
+    y_mask: np.ndarray,
+    scaler: Any,
+    feature_names: Sequence[str],
+    window_meta: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute per-service and per-metric error comparison between CloudLSTM and Naive Persistence."""
+
+    by_service: dict[str, list[int]] = {}
+    for idx, meta in enumerate(window_meta):
+        svc = str(meta.get("service_name") or meta.get("service") or meta.get("scenario_family") or "unknown")
+        by_service.setdefault(svc, []).append(idx)
+
+    per_service: dict[str, dict[str, Any]] = {}
+    for svc, indices in sorted(by_service.items()):
+        idx_arr = np.asarray(indices, dtype=int)
+        lstm_eval = compute_per_metric_evaluation(
+            y_true[idx_arr], y_pred_lstm[idx_arr], y_mask[idx_arr], scaler, feature_names
+        )
+        pers_eval = compute_per_metric_evaluation(
+            y_true[idx_arr], y_pred_persistence[idx_arr], y_mask[idx_arr], scaler, feature_names
+        )
+        lstm_macro = float(lstm_eval["macro_nmae_std"])
+        pers_macro = float(pers_eval["macro_nmae_std"])
+        per_service[svc] = {
+            "window_count": len(indices),
+            "cloudlstm_macro_nmae_std": lstm_macro,
+            "naive_persistence_macro_nmae_std": pers_macro,
+            "macro_nmae_std_delta_vs_persistence": round(lstm_macro - pers_macro, 6),
+            "beats_naive_persistence": bool(lstm_macro <= pers_macro),
+            "per_metric_mae_ratio_vs_persistence": {
+                f: round(
+                    float(lstm_eval["per_metric"][f]["mae"])
+                    / max(float(pers_eval["per_metric"][f]["mae"]), 1e-9),
+                    4,
+                )
+                for f in feature_names
+                if f in lstm_eval["per_metric"] and f in pers_eval["per_metric"]
+            },
+        }
+    return per_service
+
+
+def diagnose_cloudlstm_v2_vs_persistence(
+    checkpoint_dir: str | Path = "models/causaltwin_cloudlstm_v2",
+    *,
+    eval_report: dict[str, Any] | None = None,
+    training_history: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Diagnose per-metric and per-service errors in CloudLSTM v2 and explain why it loses to persistence."""
+
+    ckpt_dir = Path(checkpoint_dir)
+    if eval_report is None and (ckpt_dir / "eval_report.json").exists():
+        raw_eval = json.loads((ckpt_dir / "eval_report.json").read_text(encoding="utf-8"))
+        eval_report = raw_eval.get("eval", raw_eval)
+    if training_history is None and (ckpt_dir / "training_history.json").exists():
+        training_history = json.loads((ckpt_dir / "training_history.json").read_text(encoding="utf-8"))
+
+    if not isinstance(eval_report, dict) or "models" not in eval_report:
+        raise ValueError(f"Missing valid eval_report for CloudLSTM diagnostic at {ckpt_dir}")
+
+    lstm_m = eval_report["models"]["cloudlstm"]
+    pers_m = eval_report["models"]["naive_persistence"]
+
+    per_metric_comparison: dict[str, dict[str, Any]] = {}
+    worse_metrics: list[str] = []
+    for metric, l_stats in lstm_m.get("per_metric", {}).items():
+        p_stats = pers_m.get("per_metric", {}).get(metric, {})
+        l_mae = float(l_stats.get("mae", float("nan")))
+        p_mae = float(p_stats.get("mae", float("nan")))
+        l_rmse = float(l_stats.get("rmse", float("nan")))
+        p_rmse = float(p_stats.get("rmse", float("nan")))
+        l_nmae = float(l_stats.get("nmae_std", float("nan")))
+        p_nmae = float(p_stats.get("nmae_std", float("nan")))
+        mae_ratio = l_mae / max(p_mae, 1e-9)
+        rmse_ratio = l_rmse / max(p_rmse, 1e-9)
+        beats = l_nmae <= p_nmae
+        if not beats:
+            worse_metrics.append(metric)
+        per_metric_comparison[metric] = {
+            "cloudlstm_mae": l_mae,
+            "persistence_mae": p_mae,
+            "mae_ratio_vs_persistence": round(mae_ratio, 4),
+            "cloudlstm_rmse": l_rmse,
+            "persistence_rmse": p_rmse,
+            "rmse_ratio_vs_persistence": round(rmse_ratio, 4),
+            "cloudlstm_nmae_std": l_nmae,
+            "persistence_nmae_std": p_nmae,
+            "beats_persistence": beats,
+        }
+
+    root_causes: list[str] = []
+    if worse_metrics:
+        root_causes.append(
+            f"per_metric_underperformance: CloudLSTM loses to naive persistence on {worse_metrics}"
+        )
+
+    lat50 = per_metric_comparison.get("latency_p50", {})
+    lat90 = per_metric_comparison.get("latency_p90", {})
+    if lat50.get("rmse_ratio_vs_persistence", 1.0) > 2.0 or lat90.get("mae_ratio_vs_persistence", 1.0) > 1.3:
+        root_causes.append(
+            "log1p_inverse_tail_amplification: expm1 inverse scaling amplifies log-space residual errors "
+            "on high-baseline service latency windows (latency_p50 RMSE ratio="
+            f"{lat50.get('rmse_ratio_vs_persistence')}, latency_p90 MAE ratio={lat90.get('mae_ratio_vs_persistence')})"
+        )
+
+    max_grad_norm = 0.0
+    max_val_loss = 0.0
+    exploding_epochs = 0
+    if isinstance(training_history, list) and training_history:
+        max_grad_norm = max(float(e.get("grad_norm_max", 0.0)) for e in training_history)
+        max_val_loss = max(float(e.get("val_loss", 0.0)) for e in training_history)
+        exploding_epochs = sum(1 for e in training_history if e.get("exploding_grad_flag") is True)
+        if max_grad_norm > 100.0 or max_val_loss > 1e4:
+            root_causes.append(
+                f"revin_near_zero_std_gradient_explosion: max_grad_norm={max_grad_norm:.2f} and "
+                f"val_loss={max_val_loss:.2f} across {exploding_epochs} epochs prevented convergence past epoch 1"
+            )
+
+    per_service = eval_report.get("per_service", {})
+    failing_services = [
+        svc for svc, s_data in per_service.items() if not s_data.get("beats_naive_persistence", False)
+    ]
+
+    return {
+        "checkpoint_dir": str(ckpt_dir),
+        "macro_nmae_std_cloudlstm": float(lstm_m.get("macro_nmae_std", float("nan"))),
+        "macro_nmae_std_persistence": float(pers_m.get("macro_nmae_std", float("nan"))),
+        "beats_naive_persistence": bool(eval_report.get("beats_naive_persistence", False)),
+        "per_metric_comparison": per_metric_comparison,
+        "worse_metrics": worse_metrics,
+        "per_service_comparison": per_service,
+        "failing_services": failing_services,
+        "training_stability_summary": {
+            "max_grad_norm": round(max_grad_norm, 4),
+            "max_val_loss": round(max_val_loss, 4),
+            "exploding_grad_epochs": exploding_epochs,
+        },
+        "isolated_root_causes": root_causes,
     }
 
 
@@ -271,8 +426,17 @@ def verify_cloudlstm_checkpoint(
     eval_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed evaluation gate for CloudLSTM checkpoints."""
+    from causaltwin.cloudlstm.train import validate_cloudlstm_checkpoint_compatibility
+
     ckpt_dir = Path(checkpoint_dir)
     issues: list[str] = []
+
+    compat = validate_cloudlstm_checkpoint_compatibility(ckpt_dir)
+    if not compat["compatible"]:
+        return {
+            "eval_verified": False,
+            "issues": compat["issues"],
+        }
 
     if not (ckpt_dir / "model.pt").exists() or not (ckpt_dir / "model_metadata.json").exists():
         return {"eval_verified": False, "issues": ["missing checkpoint files"]}

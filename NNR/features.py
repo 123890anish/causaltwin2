@@ -24,6 +24,12 @@ def extract_features(
     eps: float = 1e-6,
 ) -> np.ndarray:
     """Compute relative improvement, headroom, q90 saturation risk, and uncertainty."""
+    if getattr(baseline, "is_post_intervention_observed", False) or getattr(
+        candidate, "is_post_intervention_observed", False
+    ):
+        raise ValueError(
+            "Post-intervention measurements must not leak into recommendation-time input features."
+        )
     bq, cq, levels = baseline.quantiles, candidate.quantiles, candidate.quantile_levels
     iv = candidate.intervention
     if iv is None:

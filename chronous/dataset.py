@@ -16,11 +16,14 @@ from sklearn.model_selection import train_test_split
 
 from chronous.schemas import (
     ACTIONS,
+    CANONICAL_ACTION_CONTRACT,
+    CANONICAL_TARGET_CONTRACT,
     FREQ,
     MIN_LEN,
     TARGETS,
     DatasetPurpose,
     InterventionEpisodeRecord,
+    validate_canonical_target_schema,
 )
 
 
@@ -32,7 +35,11 @@ def clean_and_resample(
     freq: str = FREQ,
     min_len: int = MIN_LEN,
 ) -> pd.DataFrame:
-    """Clean, resample per item_id, interpolate short target gaps, and forward-fill actions."""
+    """Clean, resample per item_id, interpolate short target gaps, and forward-fill measured actions.
+
+    Never fabricates values for completely unmeasured target or action columns.
+    """
+    validate_canonical_target_schema(targets, require_latency_p90=("latency_p90" in targets))
     required_cols = {"episode_id", "timestamp", "service", *targets, *actions}
     missing = required_cols - set(df.columns)
     if missing:
@@ -70,12 +77,155 @@ def clean_and_resample(
         return pd.DataFrame(columns=cols)
 
     out = pd.concat(cleaned_groups, ignore_index=True)
-    out = out.dropna(subset=[*targets, *actions]).reset_index(drop=True)
+    # Only drop rows where columns that actually have measurements in this dataset are NaN;
+    # completely unmeasured columns (e.g. uninstrumented error_rate or observational actions) remain NaN.
+    measured_cols = [c for c in [*targets, *actions] if out[c].notna().any()]
+    if measured_cols:
+        out = out.dropna(subset=measured_cols).reset_index(drop=True)
     if out.empty:
         return out
 
     out = out.groupby("item_id").filter(lambda g: len(g) >= min_len).reset_index(drop=True)
     return out
+
+
+def audit_dataset_quality_and_actions(
+    df: pd.DataFrame,
+    *,
+    targets: Sequence[str] = TARGETS,
+    actions: Sequence[str] = ACTIONS,
+) -> dict[str, Any]:
+    """Produce a data-quality and action-variation audit without fabricating missing values.
+
+    Reports per-action distinct observed values, actual step changes, and training eligibility,
+    plus per-target missingness and error-rate availability. An action with no observed variation
+    is explicitly marked ineligible as a learned intervention.
+    """
+    n_rows = int(len(df))
+    group_key = "item_id" if "item_id" in df.columns else ("episode_id" if "episode_id" in df.columns else None)
+
+    actions_audit: dict[str, dict[str, Any]] = {}
+    learned_actions: list[str] = []
+    unlearned_actions: list[str] = []
+
+    for col in actions:
+        if col not in df.columns or n_rows == 0:
+            actions_audit[col] = {
+                "unit": CANONICAL_ACTION_CONTRACT.get(col, {}).get("unit", "unknown"),
+                "observed_count": 0,
+                "missing_count": n_rows,
+                "distinct_observed_values": [],
+                "distinct_count": 0,
+                "actual_changes": 0,
+                "episodes_with_changes": 0,
+                "training_eligibility": "ineligible_unmeasured",
+            }
+            unlearned_actions.append(col)
+            continue
+
+        ser = pd.to_numeric(df[col], errors="coerce")
+        finite_mask = ser.notna() & np.isfinite(ser.to_numpy(dtype=float, na_value=np.nan))
+        obs_vals = ser[finite_mask].to_numpy(dtype=float)
+        obs_count = int(len(obs_vals))
+        miss_count = int(n_rows - obs_count)
+        distinct_vals = sorted({round(float(v), 6) for v in obs_vals})
+
+        actual_changes = 0
+        eps_with_changes = 0
+        if obs_count >= 2:
+            if group_key is not None:
+                for _, g in df.groupby(group_key, sort=False):
+                    g_vals = pd.to_numeric(g[col], errors="coerce").dropna().to_numpy(dtype=float)
+                    g_vals = g_vals[np.isfinite(g_vals)]
+                    if len(g_vals) >= 2:
+                        c = int(np.sum(np.abs(np.diff(g_vals)) > 1e-6))
+                        actual_changes += c
+                        if c > 0:
+                            eps_with_changes += 1
+            else:
+                actual_changes = int(np.sum(np.abs(np.diff(obs_vals)) > 1e-6))
+                eps_with_changes = 1 if actual_changes > 0 else 0
+
+        if obs_count == 0:
+            eligibility = "ineligible_unmeasured"
+        elif actual_changes == 0 or len(distinct_vals) < 2:
+            eligibility = "ineligible_no_observed_variation"
+        else:
+            eligibility = "eligible_measured_variation"
+
+        if eligibility == "eligible_measured_variation":
+            learned_actions.append(col)
+        else:
+            unlearned_actions.append(col)
+
+        actions_audit[col] = {
+            "unit": CANONICAL_ACTION_CONTRACT.get(col, {}).get("unit", "unknown"),
+            "observed_count": obs_count,
+            "missing_count": miss_count,
+            "distinct_observed_values": distinct_vals[:50],
+            "distinct_count": len(distinct_vals),
+            "actual_changes": actual_changes,
+            "episodes_with_changes": eps_with_changes,
+            "training_eligibility": eligibility,
+        }
+
+    targets_audit: dict[str, dict[str, Any]] = {}
+    for col in targets:
+        contract = CANONICAL_TARGET_CONTRACT.get(col, {})
+        if col not in df.columns or n_rows == 0:
+            targets_audit[col] = {
+                "unit": contract.get("unit", "unknown"),
+                "observed_count": 0,
+                "missing_count": n_rows,
+                "missing_fraction": 1.0 if n_rows > 0 else 0.0,
+                "zero_count": 0,
+                "nonzero_count": 0,
+                "available": False,
+                "status": "unavailable",
+            }
+            continue
+
+        ser = pd.to_numeric(df[col], errors="coerce")
+        finite_mask = ser.notna() & np.isfinite(ser.to_numpy(dtype=float, na_value=np.nan))
+        obs_vals = ser[finite_mask].to_numpy(dtype=float)
+        obs_count = int(len(obs_vals))
+        miss_count = int(n_rows - obs_count)
+        zero_count = int(np.sum(np.abs(obs_vals) <= 1e-12)) if obs_count > 0 else 0
+        nonzero_count = int(obs_count - zero_count)
+
+        if obs_count == 0:
+            status = "unavailable"
+            available = False
+        elif col == "error_rate" and nonzero_count == 0:
+            status = "unavailable_constant_zero"
+            available = False
+        else:
+            status = "available"
+            available = True
+
+        targets_audit[col] = {
+            "unit": contract.get("unit", "unknown"),
+            "observed_count": obs_count,
+            "missing_count": miss_count,
+            "missing_fraction": round(float(miss_count / n_rows), 6) if n_rows > 0 else 0.0,
+            "zero_count": zero_count,
+            "nonzero_count": nonzero_count,
+            "available": available,
+            "status": status,
+        }
+
+    return {
+        "row_count": n_rows,
+        "episode_count": int(df["episode_id"].nunique()) if "episode_id" in df.columns and not df.empty else 0,
+        "actions_audit": actions_audit,
+        "targets_audit": targets_audit,
+        "learned_intervention_actions": sorted(learned_actions),
+        "unlearned_actions": sorted(unlearned_actions),
+        "eligible_for_intervention_training": bool(len(learned_actions) > 0),
+        "error_rate_available": bool(targets_audit.get("error_rate", {}).get("available", False)),
+        "latency_p90_available": bool(targets_audit.get("latency_p90", {}).get("available", False)),
+        "latency_p50_available": bool(targets_audit.get("latency_p50", {}).get("available", False)),
+    }
 
 
 def split_by_episode(
@@ -270,15 +420,40 @@ def compute_training_normalization_stats(
 
 
 def validate_action_boundary_change(
-    df: pd.DataFrame,
+    data: pd.DataFrame | InterventionEpisodeRecord | dict[str, Any],
     *,
     actions: Sequence[str] = ("replicas", "cpu_limit", "mem_limit"),
 ) -> dict[str, Any]:
     """Verify real action changes exist across episodes rather than constant placeholder covariates.
 
+    Accepts either a DataFrame or a single InterventionEpisodeRecord / dict.
     Never fabricates artificial action changes; returns passed=False if covariates are flat.
     """
-    if df.empty:
+    if isinstance(data, InterventionEpisodeRecord) or (
+        isinstance(data, dict) and ("treatment_action" in data or "pre_action" in data)
+    ):
+        if isinstance(data, InterventionEpisodeRecord):
+            pre_map = data.control_action
+            post_map = data.treatment_action
+        else:
+            pre_map = data.get("control_action") or data.get("pre_action") or {}
+            post_map = data.get("treatment_action") or data.get("post_action") or {}
+        all_keys = sorted(set(pre_map.keys()) | set(post_map.keys()))
+        changing = [
+            k
+            for k in all_keys
+            if abs(float(post_map.get(k, 0.0)) - float(pre_map.get(k, 0.0))) > 1e-6
+        ]
+        passed = len(changing) > 0
+        return {
+            "passed": passed,
+            "reason": "real_action_changes_detected" if passed else "no_action_change_at_boundary",
+            "changing_actions": changing,
+            "change_count": len(changing),
+        }
+
+    df = data
+    if not isinstance(df, pd.DataFrame) or df.empty:
         return {"passed": False, "reason": "empty_dataframe", "changing_actions": [], "change_count": 0}
 
     present_actions = [a for a in actions if a in df.columns]
@@ -376,6 +551,9 @@ def build_validated_intervention_dataset(
                 }
                 for t in targets:
                     if t not in telemetry:
+                        if t == "error_rate":
+                            row[t] = float("nan")
+                            continue
                         valid_ep = False
                         break
                     val = float(telemetry[t][step])
@@ -386,7 +564,7 @@ def build_validated_intervention_dataset(
                 if not valid_ep:
                     break
                 for a in actions:
-                    row[a] = float(act_map.get(a, 0.0))
+                    row[a] = float(act_map[a]) if a in act_map else float("nan")
                 ep_rows.append(row)
             if not valid_ep:
                 break
@@ -405,13 +583,16 @@ def build_validated_intervention_dataset(
         "changing_actions": [],
         "change_count": 0,
     }
+    quality_audit = audit_dataset_quality_and_actions(df_out, targets=targets, actions=actions)
     report = {
         "dataset_purpose": DatasetPurpose.VALIDATED_INTERVENTION.value,
         "accepted_episodes": accepted_episodes,
         "accepted_count": len(accepted_episodes),
+        "valid_count": len(accepted_episodes),
         "rejected_count": len(rejected),
         "rejected": rejected,
         "boundary_change_check": boundary_check,
+        "quality_audit": quality_audit,
         "training_eligible": bool(len(accepted_episodes) >= 3 and boundary_check["passed"]),
     }
     return df_out, report
@@ -434,6 +615,18 @@ def validate_chronos_dataset_provenance(
     if dataset_kind not in valid_kinds:
         return False, f"invalid_dataset_kind:{dataset_kind}", {}
 
+    path = Path(source)
+    manifest_path = path / "processed" / "experiment_manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+        manifest_purpose = str(manifest.get("dataset_purpose") or "")
+        if manifest_purpose in valid_kinds:
+            dataset_kind = manifest_purpose
+
     if for_intervention_learning and dataset_kind in {
         DatasetPurpose.OBSERVATIONAL.value,
         DatasetPurpose.FAULT_TELEMETRY.value,
@@ -441,16 +634,18 @@ def validate_chronos_dataset_provenance(
         return (
             False,
             f"intervention_learning_rejected:dataset_kind_{dataset_kind}_cannot_learn_treatment_effects",
-            {"dataset_kind": dataset_kind},
+            {"dataset_kind": dataset_kind, "manifest": manifest},
         )
 
-    path = Path(source)
-    # Check if this is a Stage 9C dataset directory with experiment_manifest.json
-    manifest_path = path / "processed" / "experiment_manifest.json"
     if manifest_path.exists():
+        if for_intervention_learning and str(manifest.get("evidence_status", "")) == "observational_only":
+            return (
+                False,
+                "intervention_learning_rejected:observational_only_manifest_cannot_learn_treatment_effects",
+                {"dataset_kind": dataset_kind, "manifest": manifest},
+            )
         from validation.stage9c_runner import validate_dataset_for_training
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if for_training:
             ok, reason = validate_dataset_for_training(path)
             if not ok:
@@ -525,13 +720,15 @@ def compute_provenance_hashes(
     *,
     cleaned_df: pd.DataFrame,
     source_files: Sequence[str | Path] = (),
+    source_paths: Sequence[str | Path] = (),
     split_manifest: dict[str, Any] | str | Path | None = None,
     training_config: dict[str, Any] | None = None,
     checkpoint_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute complete content-addressable provenance hashes for reproducible artifacts."""
+    all_sources = list(source_files) + list(source_paths)
     src_hashes: dict[str, str] = {}
-    for sf in sorted(Path(p) for p in source_files):
+    for sf in sorted(Path(p) for p in all_sources):
         if sf.exists() and sf.is_file():
             src_hashes[sf.as_posix()] = compute_file_sha256(sf)
 
@@ -576,64 +773,87 @@ def compute_provenance_hashes(
     }
 
 
+def _extract_finite_float(mapping: dict[str, Any], keys: Sequence[str]) -> float:
+    """Return the first finite numeric value from `keys` in `mapping`, or NaN if none exist."""
+    for k in keys:
+        if k in mapping and mapping[k] is not None:
+            try:
+                v = float(mapping[k])
+                if np.isfinite(v):
+                    return v
+            except (TypeError, ValueError):
+                continue
+    return float("nan")
+
+
+def _compute_record_error_rate_pct(item: dict[str, Any], rps_val: float) -> float:
+    """Compute error percentage (%) using explicit error_rate or error_count / request_count * 100.
+
+    Returns NaN when error measurements or denominator are unavailable; never fabricates 0.0.
+    """
+    explicit_pct = _extract_finite_float(item, ("error_rate", "error_rate_pct", "error_pct"))
+    if np.isfinite(explicit_pct):
+        return explicit_pct
+    err_cnt = _extract_finite_float(item, ("error_count", "errors", "http_5xx", "failed_requests"))
+    req_cnt = _extract_finite_float(item, ("request_count", "requests", "total_requests"))
+    if not np.isfinite(req_cnt) and np.isfinite(rps_val) and rps_val > 0.0:
+        req_cnt = rps_val
+    if np.isfinite(err_cnt) and np.isfinite(req_cnt) and req_cnt > 0.0:
+        return (err_cnt / req_cnt) * 100.0
+    return float("nan")
+
+
 def _extract_metric_records_from_json(
     payload: object,
     *,
     episode_id: str,
-    fault_active: float,
+    fault_active: float | None = None,
 ) -> list[dict[str, object]]:
-    """Best-effort adapter mapping Lemma-RCA Cloud_Computing_Original JSON metrics to canonical observational schema."""
+    """Map Lemma-RCA Cloud_Computing_Original JSON metrics to canonical observational schema.
+
+    Preserves actual measurements only: never substitutes P50 into P90, never converts missing
+    error_rate to 0.0, never treats network byte traffic as RPS, and leaves uninstrumented
+    action controls as NaN.
+    """
     rows: list[dict[str, object]] = []
+    default_fault = float(fault_active) if (fault_active is not None and np.isfinite(fault_active)) else float("nan")
+
+    def _build_row(item: dict[str, Any], default_service: str, idx: int) -> dict[str, object]:
+        ts = item.get("timestamp") or item.get("time") or (1700000000 + idx * 5)
+        lat_p50 = _extract_finite_float(item, ("latency_p50", "latency_p50_ms", "latency-50", "p50"))
+        lat_p90 = _extract_finite_float(item, ("latency_p90", "latency_p90_ms", "latency-90", "p90"))
+        rps_val = _extract_finite_float(item, ("rps", "request_rate", "requests_per_sec", "qps"))
+        err_pct = _compute_record_error_rate_pct(item, rps_val)
+        fault_val = _extract_finite_float(item, ("fault_active",))
+        if not np.isfinite(fault_val):
+            fault_val = default_fault
+        return {
+            "episode_id": episode_id,
+            "timestamp": ts,
+            "service": str(item.get("service", default_service)),
+            "dataset_purpose": DatasetPurpose.OBSERVATIONAL.value,
+            "cpu": _extract_finite_float(item, ("cpu", "cpu_usage", "cpu_util_pct")),
+            "mem": _extract_finite_float(item, ("mem", "memory_usage", "mem_mb")),
+            "latency_p50": lat_p50,
+            "latency_p90": lat_p90,
+            "error_rate": err_pct,
+            "rps": rps_val,
+            "replicas": _extract_finite_float(item, ("replicas",)),
+            "cpu_limit": _extract_finite_float(item, ("cpu_limit",)),
+            "mem_limit": _extract_finite_float(item, ("mem_limit",)),
+            "fault_active": fault_val,
+        }
+
     if isinstance(payload, dict):
         for key, val in payload.items():
             if isinstance(val, list):
                 for idx, item in enumerate(val):
                     if isinstance(item, dict):
-                        ts = item.get("timestamp") or item.get("time") or (1700000000 + idx * 5)
-                        lat_p50 = float(item.get("latency_p50", item.get("latency", 0.0)))
-                        lat_p90 = float(item.get("latency_p90", lat_p50))
-                        rows.append(
-                            {
-                                "episode_id": episode_id,
-                                "timestamp": ts,
-                                "service": str(item.get("service", key)),
-                                "dataset_purpose": DatasetPurpose.OBSERVATIONAL.value,
-                                "cpu": float(item.get("cpu", item.get("cpu_usage", 0.0))),
-                                "mem": float(item.get("mem", item.get("memory_usage", 0.0))),
-                                "latency_p50": lat_p50,
-                                "latency_p90": lat_p90,
-                                "error_rate": float(item.get("error_rate", item.get("errors", 0.0))),
-                                "rps": float(item.get("rps", item.get("load", 0.0))),
-                                "replicas": float(item.get("replicas", 1.0)),
-                                "cpu_limit": float(item.get("cpu_limit", 1.0)),
-                                "mem_limit": float(item.get("mem_limit", 512.0)),
-                                "fault_active": float(item.get("fault_active", fault_active)),
-                            }
-                        )
+                        rows.append(_build_row(item, str(key), idx))
     elif isinstance(payload, list):
         for idx, item in enumerate(payload):
             if isinstance(item, dict):
-                ts = item.get("timestamp") or item.get("time") or (1700000000 + idx * 5)
-                lat_p50 = float(item.get("latency_p50", item.get("latency", 0.0)))
-                lat_p90 = float(item.get("latency_p90", lat_p50))
-                rows.append(
-                    {
-                        "episode_id": episode_id,
-                        "timestamp": ts,
-                        "service": str(item.get("service", "cloud-node")),
-                        "dataset_purpose": DatasetPurpose.OBSERVATIONAL.value,
-                        "cpu": float(item.get("cpu", item.get("cpu_usage", 0.0))),
-                        "mem": float(item.get("mem", item.get("memory_usage", 0.0))),
-                        "latency_p50": lat_p50,
-                        "latency_p90": lat_p90,
-                        "error_rate": float(item.get("error_rate", item.get("errors", 0.0))),
-                        "rps": float(item.get("rps", item.get("load", 0.0))),
-                        "replicas": float(item.get("replicas", 1.0)),
-                        "cpu_limit": float(item.get("cpu_limit", 1.0)),
-                        "mem_limit": float(item.get("mem_limit", 512.0)),
-                        "fault_active": float(item.get("fault_active", fault_active)),
-                    }
-                )
+                rows.append(_build_row(item, "cloud-node", idx))
     return rows
 
 
@@ -643,23 +863,31 @@ def _parse_cloudwatch_gz_members(
     episode_id: str,
     max_gz_files: int = 30,
 ) -> list[dict[str, object]]:
-    """Parse /Metrics/pod/**/*.gz JSON-lines from Lemma-RCA Cloud_Computing_Original (observational only)."""
+    """Parse /Metrics/pod/**/*.gz JSON-lines from Lemma-RCA Cloud_Computing_Original (observational only).
+
+    Preserves actual measurements:
+    - Does not fabricate replicas=1.0, cpu_limit=1.0, mem_limit=512.0, or fault_active=1.0 when absent (uses NaN).
+    - Does not substitute network_rx/receive bytes for rps.
+    - Does not copy latency_p50 into latency_p90 or zero-fill missing error_rate.
+    """
     gz_files = [
         n for n in zf.namelist() if "/Metrics/pod/" in n and n.endswith(".gz")
     ][:max_gz_files]
 
     buckets: dict[tuple[str, str], dict[str, float]] = defaultdict(
         lambda: {
-            "cpu": 0.0,
-            "mem": 0.0,
-            "latency_p50": 0.0,
-            "latency_p90": 0.0,
-            "error_rate": 0.0,
-            "rps": 0.0,
-            "replicas": 1.0,
-            "cpu_limit": 1.0,
-            "mem_limit": 512.0,
-            "fault_active": 1.0,
+            "cpu": float("nan"),
+            "mem": float("nan"),
+            "latency_p50": float("nan"),
+            "latency_p90": float("nan"),
+            "error_rate": float("nan"),
+            "error_count": float("nan"),
+            "request_count": float("nan"),
+            "rps": float("nan"),
+            "replicas": float("nan"),
+            "cpu_limit": float("nan"),
+            "mem_limit": float("nan"),
+            "fault_active": float("nan"),
         }
     )
 
@@ -688,36 +916,62 @@ def _parse_cloudwatch_gz_members(
             b = buckets[(service, ts_bucket)]
 
             for k, v in obj.items():
-                if not isinstance(v, (int, float)):
+                if not isinstance(v, (int, float)) or not np.isfinite(float(v)):
                     continue
                 kl = k.lower()
-                if "cpu" in kl:
-                    b["cpu"] = float(v)
-                elif "memory_working_set" in kl or ("mem" in kl and "fail" not in kl):
-                    b["mem"] = float(v)
-                elif "fail" in kl or "error" in kl:
-                    b["error_rate"] += float(v)
-                elif "network_rx" in kl or "receive" in kl or "rps" in kl:
-                    b["rps"] = float(v)
-                elif "latency_p90" in kl or "p90" in kl:
-                    b["latency_p90"] = float(v)
-                elif "latency_p50" in kl or "p50" in kl:
-                    b["latency_p50"] = float(v)
-                elif "latency" in kl or "duration" in kl:
-                    b["latency_p50"] = float(v)
-                    if b["latency_p90"] == 0.0:
-                        b["latency_p90"] = float(v)
+                fval = float(v)
+                if "cpu_limit" in kl or "cpulimit" in kl:
+                    b["cpu_limit"] = fval
+                elif "mem_limit" in kl or "memory_limit" in kl:
+                    b["mem_limit"] = fval / (1024.0 * 1024.0) if fval > 1e5 else fval
+                elif "replica" in kl:
+                    b["replicas"] = fval
+                elif "fault_active" in kl:
+                    b["fault_active"] = fval
+                elif "cpu" in kl:
+                    b["cpu"] = fval
+                elif "memory_working_set" in kl or ("mem" in kl and "fail" not in kl and "limit" not in kl):
+                    b["mem"] = fval / (1024.0 * 1024.0) if fval > 1e5 else fval
+                elif kl in {"error_rate", "error_rate_pct", "error_pct"}:
+                    b["error_rate"] = fval
+                elif "error_count" in kl or "http_5xx" in kl or "failed_requests" in kl:
+                    b["error_count"] = (0.0 if np.isnan(b["error_count"]) else b["error_count"]) + fval
+                elif kl in {"rps", "request_rate", "requests_per_sec", "qps"}:
+                    # Strictly request rate; never map network_rx / receive bytes into rps
+                    b["rps"] = fval
+                elif "request_count" in kl or "total_requests" in kl:
+                    b["request_count"] = fval
+                elif "latency_p90" in kl or "latency-90" in kl or kl == "p90":
+                    b["latency_p90"] = fval
+                elif "latency_p50" in kl or "latency-50" in kl or kl == "p50":
+                    b["latency_p50"] = fval
 
-    return [
-        {
-            "episode_id": episode_id,
-            "timestamp": ts_bucket,
-            "service": service,
-            "dataset_purpose": DatasetPurpose.OBSERVATIONAL.value,
-            **vals,
-        }
-        for (service, ts_bucket), vals in buckets.items()
-    ]
+    out_rows: list[dict[str, object]] = []
+    for (service, ts_bucket), vals in buckets.items():
+        err_rate = vals["error_rate"]
+        if np.isnan(err_rate) and np.isfinite(vals["error_count"]):
+            denom = vals["request_count"] if np.isfinite(vals["request_count"]) and vals["request_count"] > 0 else vals["rps"]
+            if np.isfinite(denom) and denom > 0:
+                err_rate = (vals["error_count"] / denom) * 100.0
+        out_rows.append(
+            {
+                "episode_id": episode_id,
+                "timestamp": ts_bucket,
+                "service": service,
+                "dataset_purpose": DatasetPurpose.OBSERVATIONAL.value,
+                "cpu": vals["cpu"],
+                "mem": vals["mem"],
+                "latency_p50": vals["latency_p50"],
+                "latency_p90": vals["latency_p90"],
+                "error_rate": err_rate,
+                "rps": vals["rps"],
+                "replicas": vals["replicas"],
+                "cpu_limit": vals["cpu_limit"],
+                "mem_limit": vals["mem_limit"],
+                "fault_active": vals["fault_active"],
+            }
+        )
+    return out_rows
 
 
 def load_cloud_computing_dataset(
@@ -755,7 +1009,15 @@ def load_rcaeval_dataset(
     *,
     max_incidents: int = 30,
 ) -> pd.DataFrame:
-    """Load multi-episode RCAEval metrics.parquet files (fault telemetry only, not intervention learning)."""
+    """Load multi-episode RCAEval metrics.parquet files (fault telemetry only, not intervention learning).
+
+    Preserves actual measurements:
+    - Extracts genuine `<svc>_latency-50` and `<svc>_latency-90` without copying P50 into P90.
+    - Never zero-fills missing targets or unmeasured error rates.
+    - Computes error_rate (%) using `<svc>_load` denominator when error counts are reported.
+    - Leaves uninstrumented action columns (`replicas`, `cpu_limit`, `mem_limit`) as NaN rather than 1.0/512.0.
+    - Distinguishes unknown fault_active (NaN when inject_time.txt is absent) from inactive (0.0 before inject_ts).
+    """
     root = Path(data_dir)
     if not root.exists():
         raise FileNotFoundError(f"RCAEval directory not found: {root}")
@@ -799,45 +1061,94 @@ def load_rcaeval_dataset(
             {
                 col.rsplit("_", 1)[0]
                 for col in df_raw.columns
-                if col.endswith("_cpu") or col.endswith("_latency") or col.endswith("_latency-50")
+                if col.endswith("_cpu") or col.endswith("_latency-50") or col.endswith("_latency-90")
             }
         )
         kept = 0
         for svc in services:
             cpu_col = f"{svc}_cpu"
             mem_col = f"{svc}_mem"
-            lat50_col = f"{svc}_latency-50" if f"{svc}_latency-50" in df_raw.columns else f"{svc}_latency"
-            lat90_col = f"{svc}_latency-90" if f"{svc}_latency-90" in df_raw.columns else lat50_col
+            lat50_col = f"{svc}_latency-50"
+            lat90_col = f"{svc}_latency-90"
             load_col = f"{svc}_load"
-            err_col = f"{svc}_error" if f"{svc}_error" in df_raw.columns else "frontend_error"
+            err_col = f"{svc}_error"
+            rep_col = f"{svc}_replicas"
+            cpulim_col = f"{svc}_cpu_limit"
+            memlim_col = f"{svc}_mem_limit"
 
-            if lat50_col not in df_raw.columns or cpu_col not in df_raw.columns:
+            if cpu_col not in df_raw.columns or (lat50_col not in df_raw.columns and lat90_col not in df_raw.columns):
                 continue
-            lat50_series = pd.to_numeric(df_raw[lat50_col], errors="coerce").fillna(0.0)
-            lat90_series = pd.to_numeric(df_raw[lat90_col], errors="coerce").fillna(0.0)
-            cpu_series = pd.to_numeric(df_raw[cpu_col], errors="coerce").fillna(0.0)
-            if float(lat50_series.std()) <= 1e-9 or float(cpu_series.std()) <= 1e-9:
+
+            cpu_series = pd.to_numeric(df_raw[cpu_col], errors="coerce")
+            lat50_series = (
+                pd.to_numeric(df_raw[lat50_col], errors="coerce")
+                if lat50_col in df_raw.columns
+                else pd.Series(np.nan, index=df_raw.index, dtype=float)
+            )
+            lat90_series = (
+                pd.to_numeric(df_raw[lat90_col], errors="coerce")
+                if lat90_col in df_raw.columns
+                else pd.Series(np.nan, index=df_raw.index, dtype=float)
+            )
+
+            ref_lat = lat90_series if lat90_series.notna().any() else lat50_series
+            if float(ref_lat.dropna().std() or 0.0) <= 1e-9 or float(cpu_series.dropna().std() or 0.0) <= 1e-9:
                 continue
 
             mem_vals = (
-                pd.to_numeric(df_raw[mem_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+                pd.to_numeric(df_raw[mem_col], errors="coerce").to_numpy(dtype=float)
                 if mem_col in df_raw.columns
-                else np.zeros(len(df_raw), dtype=float)
+                else np.full(len(df_raw), np.nan, dtype=float)
             )
-            if mem_vals.max() > 1e5:
+            if np.isfinite(mem_vals).any() and float(np.nanmax(mem_vals)) > 1e5:
                 mem_vals = mem_vals / (1024.0 * 1024.0)  # bytes -> MB
+
             lat50_vals = lat50_series.to_numpy(dtype=float)
             lat90_vals = lat90_series.to_numpy(dtype=float)
-            if lat50_vals.max() < 20.0:
+            if np.isfinite(lat50_vals).any() and float(np.nanmax(lat50_vals)) < 20.0:
                 lat50_vals = lat50_vals * 1000.0  # seconds -> ms
-            if lat90_vals.max() < 20.0:
+            if np.isfinite(lat90_vals).any() and float(np.nanmax(lat90_vals)) < 20.0:
                 lat90_vals = lat90_vals * 1000.0  # seconds -> ms
+
+            rps_vals = (
+                pd.to_numeric(df_raw[load_col], errors="coerce").to_numpy(dtype=float)
+                if load_col in df_raw.columns
+                else np.full(len(df_raw), np.nan, dtype=float)
+            )
+
+            if err_col in df_raw.columns:
+                raw_err = pd.to_numeric(df_raw[err_col], errors="coerce").to_numpy(dtype=float)
+                # If raw_err is an error count and rps_vals (>0) is present, normalize to percentage when raw_err > 1.0
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    err_vals = np.where(
+                        np.isfinite(raw_err) & np.isfinite(rps_vals) & (rps_vals > 0.0) & (raw_err > 1.0),
+                        np.minimum(100.0, (raw_err / rps_vals) * 100.0),
+                        raw_err,
+                    )
+            else:
+                err_vals = np.full(len(df_raw), np.nan, dtype=float)
+
+            replicas_vals = (
+                pd.to_numeric(df_raw[rep_col], errors="coerce").to_numpy(dtype=float)
+                if rep_col in df_raw.columns
+                else np.full(len(df_raw), np.nan, dtype=float)
+            )
+            cpu_limit_vals = (
+                pd.to_numeric(df_raw[cpulim_col], errors="coerce").to_numpy(dtype=float)
+                if cpulim_col in df_raw.columns
+                else np.full(len(df_raw), np.nan, dtype=float)
+            )
+            mem_limit_vals = (
+                pd.to_numeric(df_raw[memlim_col], errors="coerce").to_numpy(dtype=float)
+                if memlim_col in df_raw.columns
+                else np.full(len(df_raw), np.nan, dtype=float)
+            )
 
             ts_series = pd.to_datetime(df_raw["time"], unit="s", utc=True)
             fault_vec = (
-                (df_raw["time"] >= inject_ts).astype(float)
+                (df_raw["time"] >= inject_ts).astype(float).to_numpy(dtype=float)
                 if inject_ts is not None
-                else np.zeros(len(df_raw), dtype=float)
+                else np.full(len(df_raw), np.nan, dtype=float)
             )
             ep_df = pd.DataFrame(
                 {
@@ -849,15 +1160,11 @@ def load_rcaeval_dataset(
                     "mem": mem_vals,
                     "latency_p50": lat50_vals,
                     "latency_p90": lat90_vals,
-                    "error_rate": pd.to_numeric(df_raw[err_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-                    if err_col in df_raw.columns
-                    else np.zeros(len(df_raw), dtype=float),
-                    "rps": pd.to_numeric(df_raw[load_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-                    if load_col in df_raw.columns
-                    else np.zeros(len(df_raw), dtype=float),
-                    "replicas": np.ones(len(df_raw), dtype=float),
-                    "cpu_limit": np.ones(len(df_raw), dtype=float),
-                    "mem_limit": np.full(len(df_raw), 512.0, dtype=float),
+                    "error_rate": err_vals,
+                    "rps": rps_vals,
+                    "replicas": replicas_vals,
+                    "cpu_limit": cpu_limit_vals,
+                    "mem_limit": mem_limit_vals,
                     "fault_active": fault_vec,
                 }
             )

@@ -184,6 +184,8 @@ class RankInterventionsView(APIView):
                     model=model,
                     target_service=payload.target_service,
                     feasibility_fn=_make_feasibility_fn(payload.state, payload.limits),
+                    eval_verified=bool(getattr(model, "eval_verified", True)),
+                    checkpoint_hash=getattr(model, "checkpoint_hash_sha256", None),
                 )
             except Exception:
                 return Response(
@@ -204,6 +206,7 @@ class RankInterventionsView(APIView):
                 )
 
             from pathlib import Path
+            from NNR.model import ARCHITECTURE_VERSION
 
             raw_model_path = str(getattr(settings, "CHRONOS_MODEL_PATH", "amazon/chronos-2"))
             model_version = Path(raw_model_path).name if ("\\" in raw_model_path or raw_model_path.startswith("/")) else raw_model_path
@@ -247,7 +250,7 @@ class RankInterventionsView(APIView):
                 user=request.user,
                 forecast_record=forecast_rec,
                 service=payload.service,
-                model_version="nnr_mlp_v1",
+                model_version=ARCHITECTURE_VERSION,
                 candidates_json=[r["intervention"] for r in ranked_serialized],
                 features_json=[r["features"] for r in ranked_serialized],
                 scores_json=[r["score"] for r in ranked_serialized],

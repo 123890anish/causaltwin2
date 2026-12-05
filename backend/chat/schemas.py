@@ -19,10 +19,17 @@ class ChatQueryInput(BaseModel):
 
     prompt: str = Field(min_length=1, max_length=2000)
     session_id: int | None = Field(default=None, ge=1)
+    test_case_id: str | None = Field(default=None, max_length=128)
+    service: str | None = Field(default=None, max_length=128)
     horizon_steps: int = Field(default=12, ge=1, le=120)
     telemetry: list[dict[str, Any]] | None = None
     prometheus_url: str | None = None
     use_chronos: bool = False
+    run_qwen_mcda: bool = True
+    execute_testbed: bool = False
+    max_candidates: int = Field(default=4, ge=1, le=12)
+    shortlist_top_k: int = Field(default=2, ge=1, le=8)
+    mcda_weights: dict[str, float] | None = None
 
 
 class ChatMessageOut(BaseModel):

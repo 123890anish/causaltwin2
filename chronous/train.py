@@ -7,7 +7,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from chronous.schemas import ACTIONS, CTX_LEN, FREQ, PRED_LEN, QUANTILES, SCHEMA_VERSION, TARGETS
+from chronous.schemas import (
+    ACTIONS,
+    CTX_LEN,
+    FREQ,
+    PRED_LEN,
+    QUANTILES,
+    SCHEMA_VERSION,
+    TARGETS,
+    ModelingTask,
+    compute_window_durations,
+    validate_canonical_target_schema,
+)
 
 
 def load_chronos2_pipeline(
@@ -82,34 +93,78 @@ def save_versioned_model(
     freq: str = FREQ,
     quantiles: Sequence[float] = QUANTILES,
     dataset_purpose: str | None = None,
+    modeling_task: str = ModelingTask.OBSERVATIONAL_FORECASTING.value,
     provenance_hashes: dict[str, Any] | None = None,
+    forecast_verified: bool = False,
+    intervention_verified: bool = False,
     extra_metadata: dict[str, Any] | None = None,
     allow_overwrite: bool = False,
 ) -> Path:
-    """Save fine-tuned Chronos-2 weights alongside schema version, provenance hashes, and metrics."""
+    """Save fine-tuned Chronos-2 weights alongside schema contract, window durations, provenance, and verification status.
+
+    Never overwrites existing checkpoints (`causaltwin_chronos2_lora_v1` is permanently protected).
+    Saves unsuccessful or unverified runs explicitly as `UNVERIFIED_EXPERIMENT_ARTIFACT`.
+    """
     out = Path(output_dir)
+    if out.name == "causaltwin_chronos2_lora_v1":
+        raise FileExistsError(
+            "Refusing to modify preserved checkpoint models/causaltwin_chronos2_lora_v1; "
+            "write to a new versioned directory."
+        )
     if not allow_overwrite and (out / "model_metadata.json").exists():
         raise FileExistsError(f"Refusing to overwrite existing Chronos-2 checkpoint at {out}")
+
+    schema_contract = validate_canonical_target_schema(
+        targets, require_latency_p90=("latency_p90" in targets)
+    )
+    window_durations = compute_window_durations(ctx_len=ctx_len, pred_len=pred_len, freq=freq)
+
+    # An observational forecasting model can NEVER be marked intervention_verified
+    effective_intervention_verified = (
+        bool(intervention_verified)
+        and modeling_task == ModelingTask.INTERVENTION_EFFECT_PREDICTION.value
+    )
+    effective_forecast_verified = bool(forecast_verified)
+    effective_eval_verified = (
+        effective_forecast_verified and effective_intervention_verified
+        if modeling_task == ModelingTask.INTERVENTION_EFFECT_PREDICTION.value
+        else False
+    )
+
     out.mkdir(parents=True, exist_ok=True)
     pipe.save_pretrained(str(out))
 
     metadata: dict[str, Any] = {
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "schema_version": SCHEMA_VERSION,
+        "schema_contract": schema_contract,
+        "modeling_task": modeling_task,
         "dataset_purpose": dataset_purpose,
         "data_hash": data_hash,
         "provenance_hashes": provenance_hashes or {},
         "targets": list(targets),
         "actions": list(actions),
-        "pred_len": pred_len,
-        "ctx_len": ctx_len,
-        "freq": freq,
+        "pred_len": int(pred_len),
+        "ctx_len": int(ctx_len),
+        "freq": str(freq),
+        "window_durations": window_durations,
         "quantiles": list(quantiles),
         "metrics": metrics,
-        "eval_verified": False,
+        "forecast_verified": effective_forecast_verified,
+        "intervention_verified": effective_intervention_verified,
+        "eval_verified": effective_eval_verified,
+        "deployment_status": (
+            "VERIFIED_CHECKPOINT" if effective_eval_verified else "UNVERIFIED_EXPERIMENT_ARTIFACT"
+        ),
     }
     if extra_metadata:
         metadata.update(extra_metadata)
+    # Never allow extra_metadata to force intervention_verified on an observational model
+    if modeling_task == ModelingTask.OBSERVATIONAL_FORECASTING.value:
+        metadata["intervention_verified"] = False
+        metadata["eval_verified"] = False
+        metadata["deployment_status"] = "UNVERIFIED_EXPERIMENT_ARTIFACT"
+
     (out / "model_metadata.json").write_text(
         json.dumps(metadata, indent=2), encoding="utf-8"
     )

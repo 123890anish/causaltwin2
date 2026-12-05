@@ -125,12 +125,21 @@ export const dashboardApi = {
       throw new Error("Failed to delete chat session");
     }
   },
-  sendChatQuery: (prompt, sessionId = null) =>
+  sendChatQuery: (prompt, sessionId = null, options = {}) =>
     apiRequest("/api/chat/query/", {
       method: "POST",
       body: JSON.stringify({
         prompt,
         ...(sessionId ? { session_id: sessionId } : {}),
+        ...options,
+      }),
+    }),
+  evaluateTestCase: (prompt, options = {}) =>
+    apiRequest("/api/chat/evaluate/", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt,
+        ...options,
       }),
     }),
 };

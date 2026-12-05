@@ -52,6 +52,9 @@ def assess(bundle: EvidenceBundle) -> dict[str, Any]:
     if o is None:
         s["optimization"] = EvidenceStatus.MISSING
         gaps.append("No optimizer output.")
+    elif bundle.audit.get("ranker_eval_verified") is False:
+        s["optimization"] = EvidenceStatus.PARTIAL
+        gaps.append("Ranker model evaluation is not verified.")
     else:
         s["optimization"] = EvidenceStatus.AVAILABLE
 

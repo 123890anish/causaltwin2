@@ -404,6 +404,67 @@ def build_memory_calibration_plan() -> dict[str, Any]:
     }
 
 
+def build_stage9c_expansion_specs(concurrency: int = PILOT_V1_CONCURRENCY) -> list[ExperimentSpec]:
+    """Return independent matched-pair specs addressing all 5 Step 3 category shortfalls.
+
+    Covers:
+    - Replica scaling 1 -> 2 (+2 pairs to reach >=3)
+    - Replica scaling 2 -> 4 (+3 pairs to reach >=3)
+    - CPU adjustment (+2 pairs to reach >=3)
+    - Memory adjustment (+2 pairs to reach >=3)
+    - Combined CPU + replica (+2 pairs to reach >=3)
+    """
+    return [
+        # Replica scaling 1 -> 2
+        ExperimentSpec("exp_rep12_01", "pair_exp_rep12_01", "replica_scaling", concurrency, 0.5, 256, {"target_replicas": 2}),
+        ExperimentSpec("exp_rep12_02", "pair_exp_rep12_02", "replica_scaling", concurrency, 0.5, 256, {"target_replicas": 2}),
+        # Replica scaling 2 -> 4
+        ExperimentSpec("exp_rep24_01", "pair_exp_rep24_01", "replica_scaling", concurrency, 0.5, 256, {"target_replicas": 4}),
+        ExperimentSpec("exp_rep24_02", "pair_exp_rep24_02", "replica_scaling", concurrency, 0.5, 256, {"target_replicas": 4}),
+        ExperimentSpec("exp_rep24_03", "pair_exp_rep24_03", "replica_scaling", concurrency, 0.5, 256, {"target_replicas": 4}),
+        # CPU limit adjustment
+        ExperimentSpec("exp_cpu_01", "pair_exp_cpu_01", "cpu_limit_adjustment", concurrency, 0.25, 256, {"target_cpus": 0.75}),
+        ExperimentSpec("exp_cpu_02", "pair_exp_cpu_02", "cpu_limit_adjustment", concurrency, 0.25, 256, {"target_cpus": 0.75}),
+        # Memory limit adjustment
+        ExperimentSpec("exp_mem_01", "pair_exp_mem_01", "memory_limit_adjustment", concurrency, 0.5, 96, {"target_mem_mb": 256, "alloc_mb": 6}, "?alloc_mb=6"),
+        ExperimentSpec("exp_mem_02", "pair_exp_mem_02", "memory_limit_adjustment", concurrency, 0.5, 96, {"target_mem_mb": 256, "alloc_mb": 6}, "?alloc_mb=6"),
+        # Combined CPU + replica
+        ExperimentSpec("exp_comb_01", "pair_exp_comb_01", "combined_cpu_replica", concurrency, 0.25, 256, {"target_replicas": 2, "target_cpus": 0.5}),
+        ExperimentSpec("exp_comb_02", "pair_exp_comb_02", "combined_cpu_replica", concurrency, 0.25, 256, {"target_replicas": 2, "target_cpus": 0.5}),
+    ]
+
+
+def build_stage9c_expansion_plan(
+    *,
+    concurrency: int = PILOT_V1_CONCURRENCY,
+    seed: int = 9003,
+) -> dict[str, Any]:
+    """Build randomized treatment/control experiment plan for collecting Step 3 independent pairs."""
+    specs = build_stage9c_expansion_specs(concurrency=concurrency)
+    paired_plan = build_randomized_experiment_plan(specs, seed=seed)
+    return {
+        "seed": seed,
+        "profile": "stage9c_expansion_v1",
+        "concurrency": int(concurrency),
+        "think_time_s": VALIDATED_STAGE9B_THINK_TIME_S,
+        "step_interval_s": VALIDATED_STAGE9B_STEP_INTERVAL_S,
+        "cpu_col": VALIDATED_STAGE9B_CPU_COL,
+        "assignments": paired_plan["assignments"],
+    }
+
+
+def export_stage9c_intervention_pairs(
+    dataset_roots: list[str | Path],
+    *,
+    step_interval_s: float = VALIDATED_STAGE9B_STEP_INTERVAL_S,
+) -> list[dict[str, Any]]:
+    """Export independent treatment/control pairs in the canonical Step 2 dataset schema."""
+    from chronous.counterfactual_dataset import load_stage9c_intervention_pairs
+
+    pairs = load_stage9c_intervention_pairs(dataset_roots, step_interval_s=step_interval_s)
+    return [p.to_dict() for p in pairs]
+
+
 def check_host_memory_safety(min_available_mb: float = 1024.0) -> tuple[bool, float]:
     """Verify host has sufficient free RAM before launching an experiment (fail closed)."""
     try:

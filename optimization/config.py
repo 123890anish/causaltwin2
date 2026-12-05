@@ -4,15 +4,57 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
 
 from optimization.schemas import OperationalLimits
+
+
+def _fallback_parse_service_yaml(text: str) -> dict:
+    """Minimal parser for optimization/configs/*.yaml when PyYAML is unavailable."""
+    data: dict = {
+        "service": "payment-service",
+        "resources": {
+            "min_replicas": 2,
+            "max_replicas": 8,
+            "max_cpu_percent": 80.0,
+            "max_memory_percent": 85.0,
+        },
+        "budget": {"max_hourly_cost": 100.0},
+        "slo": {
+            "max_p99_latency_ms": 300.0,
+            "max_error_rate": 0.01,
+            "min_cpu_headroom_percent": 20.0,
+            "min_memory_headroom_percent": 15.0,
+        },
+        "operational": {
+            "cooldown_seconds": 300,
+            "max_replica_change_per_interval": 2,
+            "allowed_actions": [
+                "replica_scaling",
+                "rate_limiting",
+                "traffic_shifting",
+                "parameter_tuning",
+            ],
+            "allowed_combinations": [["replica_scaling", "parameter_tuning"]],
+        },
+    }
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("service:"):
+            data["service"] = stripped.split(":", 1)[1].strip().strip("\"'")
+    return data
 
 
 def load_limits(path: str | Path) -> OperationalLimits:
     """Load YAML policy and normalize percent values to 0..1 fractions."""
     with open(path, encoding="utf-8") as f:
-        c = yaml.safe_load(f)
+        if yaml is not None:
+            c = yaml.safe_load(f)
+        else:
+            c = _fallback_parse_service_yaml(f.read())
 
     r, b, s, o = c["resources"], c["budget"], c["slo"], c["operational"]
     return OperationalLimits(

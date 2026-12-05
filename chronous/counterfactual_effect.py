@@ -1,36 +1,64 @@
-"""Hybrid Counterfactual Intervention Effect Predictor: Frozen Y^(0) + Mechanistic Prior + Pluggable Residual."""
+"""Hybrid Counterfactual Intervention Effect Predictor: Frozen Y^(0) + Mechanistic Prior + Evidence-Gated Residual."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
-from chronous.schemas import ACTIONS, PRED_LEN, QUANTILES, TARGETS
+from chronous.counterfactual_dataset import (
+    CANONICAL_PAIR_METRICS,
+    INITIAL_ELIGIBILITY_MIN_PAIRS_PER_CATEGORY,
+    InterventionPairObservation,
+    audit_intervention_pair_coverage,
+    compute_intervention_pairs_hash,
+)
+from chronous.counterfactual_targets import (
+    compute_actual_intervention_effect,
+    compute_residual_training_targets,
+    verify_residual_target_calculation,
+)
+from chronous.counterfactual_validation import (
+    PROHIBITED_LATENCY_KEYS,
+    validate_intervention_pair_dataset,
+)
+from chronous.evaluate_counterfactual_residual import (
+    evaluate_counterfactual_residual_models,
+    split_intervention_pairs_grouped,
+    validate_grouped_pair_splits,
+)
+from chronous.residual_model import (
+    RESIDUAL_FEATURE_SCHEMA,
+    RegularizedLinearResidualModel,
+    featurize_intervention_transition,
+    fit_regularized_residual_model,
+)
+from chronous.schemas import (
+    ACTIONS,
+    PRED_LEN,
+    PROHIBITED_SUBSTITUTE_TARGETS,
+    QUANTILES,
+    TARGETS,
+    validate_canonical_target_schema,
+)
 
+# Strictly map only valid canonical Chronos-2 channels; latency_p95 is prohibited.
 _CHRONOS_TO_CANONICAL_METRIC: dict[str, str] = {
     "cpu": "cpu_quota_util_pct",
     "mem": "mem_mb",
     "latency_p50": "latency_p50_ms",
     "latency_p90": "latency_p90_ms",
-    "latency_p95": "latency_p95_ms",
     "error_rate": "error_rate_pct",
     "rps": "request_rate_rps",
 }
 
-_ALL_CANONICAL_OUTPUT_METRICS: tuple[str, ...] = (
-    "cpu_quota_util_pct",
-    "mem_mb",
-    "latency_p50_ms",
-    "latency_p90_ms",
-    "error_rate_pct",
-    "request_rate_rps",
-)
+_ALL_CANONICAL_OUTPUT_METRICS: tuple[str, ...] = CANONICAL_PAIR_METRICS
 
 MemoryEffectFn = Callable[["InterventionTransitionFeatures", str | None], float]
 ErrorEffectFn = Callable[["InterventionTransitionFeatures", str | None], float]
@@ -87,19 +115,25 @@ class InterventionTransitionFeatures:
 
 
 def build_intervention_transition_features(
-    pre_state: dict[str, float | None],
-    action: dict[str, float],
+    pre_state: Mapping[str, float | None],
+    action: Mapping[str, float],
     *,
     time_since_action_s: float = 0.0,
 ) -> InterventionTransitionFeatures:
     """Build continuous, scale-invariant capacity-ratio and DB-bottleneck features."""
+    bad_lat = [k for k in pre_state.keys() if k in PROHIBITED_LATENCY_KEYS]
+    if bad_lat:
+        raise ValueError(
+            f"Incompatible latency percentile key(s) {bad_lat} in pre_state; use latency_p50_ms and latency_p90_ms."
+        )
+
     rep_pre = max(float(pre_state.get("replicas", 1.0) or 1.0), 1e-6)
     cpu_pre = max(float(pre_state.get("cpu_limit", 0.5) or 0.5), 1e-6)
-    mem_lim_pre = max(float(pre_state.get("mem_limit_mb", 256.0) or 256.0), 1e-6)
+    mem_lim_pre = max(float(pre_state.get("mem_limit_mb", pre_state.get("mem_limit", 256.0)) or 256.0), 1e-6)
 
     rep_post = max(float(action.get("replicas", rep_pre)), 1e-6)
     cpu_post = max(float(action.get("cpu_limit", cpu_pre)), 1e-6)
-    mem_lim_post = max(float(action.get("mem_limit_mb", mem_lim_pre)), 1e-6)
+    mem_lim_post = max(float(action.get("mem_limit_mb", action.get("mem_limit", mem_lim_pre))), 1e-6)
     rate_ratio = float(np.clip(float(action.get("rate_limit_ratio", 1.0)), 0.05, 2.0))
 
     tot_cpu_pre = rep_pre * cpu_pre
@@ -112,7 +146,8 @@ def build_intervention_transition_features(
     lat_p50_pre = max(float(pre_state.get("latency_p50_ms", 0.0) or 0.0), 0.0)
     lat_p90_pre = max(float(pre_state.get("latency_p90_ms", lat_p50_pre) or lat_p50_pre), 0.0)
     rps_pre = max(float(pre_state.get("request_rate_rps", 0.0) or 0.0), 0.0)
-    err_pre = float(pre_state.get("error_rate_pct", 0.0) or 0.0)
+    err_raw = pre_state.get("error_rate_pct")
+    err_pre = float(err_raw) if (err_raw is not None and np.isfinite(float(err_raw))) else 0.0
     db_ms_pre = max(float(pre_state.get("db_response_ms", 0.0) or 0.0), 0.0)
 
     db_share = float(np.clip(db_ms_pre / max(lat_p50_pre, 1e-6), 0.0, 1.0)) if lat_p50_pre > 0.0 else 0.0
@@ -183,10 +218,13 @@ def compute_mechanistic_delta(
 ) -> dict[str, Any]:
     """Compute analytical mechanistic delta Y_mech(X_t, A_t) with a DB-contention gate.
 
-    Memory and error-rate effects are never invented from hardcoded constants:
-    pass empirically calibrated `mem_effect_fn(features, service_name)` and
-    `error_effect_fn(features, service_name)`, otherwise they are explicitly marked
-    `"unverified_unavailable"` in `effect_availability`.
+    Step 8 guarantees:
+    - Each mechanistic value is explicitly classified in `effect_epistemic_status` as
+      `"measured"`, `"calibrated"`, `"assumed"`, or `"unavailable"`.
+    - Memory change never uses an unverified fixed +18 MB/replica constant; it requires
+      an empirically calibrated `mem_effect_fn` or is marked `"unavailable"` (`None`).
+    - Error-rate change is never assumed to be 0.0 without suitable measurements; it
+      requires an empirically calibrated `error_effect_fn` or is marked `"unavailable"` (`None`).
     """
     if features.effect_scope == "no_action":
         return {
@@ -199,6 +237,7 @@ def compute_mechanistic_delta(
                 "request_rate_rps": 0.0,
             },
             "effect_availability": {k: "no_action" for k in _ALL_CANONICAL_OUTPUT_METRICS},
+            "effect_epistemic_status": {k: "no_action" for k in _ALL_CANONICAL_OUTPUT_METRICS},
             "db_contention_gated": False,
             "worker_compute_share": round(1.0 - features.db_latency_share_pre, 6),
             "gate_reason": "no_action",
@@ -243,17 +282,21 @@ def compute_mechanistic_delta(
     if mem_effect_fn is not None:
         delta_mem: float | None = round(float(mem_effect_fn(features, service_name)), 4)
         mem_status = "empirically_calibrated"
+        mem_epistemic = "calibrated"
     else:
         delta_mem = None
         mem_status = "unverified_unavailable"
+        mem_epistemic = "unavailable"
 
     # 4. Error-rate effect: empirically calibrated g(action, pre_state, workload), never assumed 0.0
     if error_effect_fn is not None:
         delta_err: float | None = round(float(error_effect_fn(features, service_name)), 4)
         err_status = "empirically_calibrated"
+        err_epistemic = "calibrated"
     else:
         delta_err = None
         err_status = "unverified_unavailable"
+        err_epistemic = "unavailable"
 
     # 5. Throughput prior
     if features.is_load_shed:
@@ -285,9 +328,141 @@ def compute_mechanistic_delta(
             "error_rate_pct": err_status,
             "request_rate_rps": "mechanistic_prior",
         },
+        "effect_epistemic_status": {
+            "cpu_quota_util_pct": "assumed",
+            "mem_mb": mem_epistemic,
+            "latency_p50_ms": "assumed",
+            "latency_p90_ms": "assumed",
+            "error_rate_pct": err_epistemic,
+            "request_rate_rps": "assumed",
+        },
         "db_contention_gated": db_gated,
         "worker_compute_share": round(float(worker_share), 6),
         "gate_reason": gate_reason,
+    }
+
+
+def validate_and_calibrate_memory_mechanistic_estimate(
+    pairs: Sequence[InterventionPairObservation | Mapping[str, Any]],
+    *,
+    legacy_assumed_mb_per_replica: float = 18.0,
+) -> dict[str, Any]:
+    """Step 8: Validate the legacy 18 MB/replica memory assumption against real measured intervention pairs
+    and return an empirically calibrated memory effect function when sufficient replica-scaling observations exist.
+    """
+    validation = validate_intervention_pair_dataset(pairs)
+    valid_pairs = validation["valid_pairs"]
+
+    replica_deltas: list[float] = []
+    measured_mem_effects: list[float] = []
+    legacy_errors: list[float] = []
+
+    for pair in valid_pairs:
+        feats = build_intervention_transition_features(pair.pre_state, pair.treatment_action)
+        d_rep = feats.replicas_post - feats.replicas_pre
+        if abs(d_rep) <= 1e-6:
+            continue
+        act = compute_actual_intervention_effect(pair)["tau_actual"].get("mem_mb")
+        if act is None or not np.isfinite(float(act)):
+            continue
+        replica_deltas.append(float(d_rep))
+        measured_mem_effects.append(float(act))
+        legacy_pred = float(legacy_assumed_mb_per_replica) * float(d_rep)
+        legacy_errors.append(abs(float(act) - legacy_pred))
+
+    if len(replica_deltas) < 2:
+        return {
+            "calibrated": False,
+            "status": "unavailable_insufficient_replica_observations",
+            "sample_count": len(replica_deltas),
+            "legacy_assumed_mb_per_replica": legacy_assumed_mb_per_replica,
+            "calibrated_mb_per_replica": None,
+            "mem_effect_fn": None,
+        }
+
+    x_arr = np.asarray(replica_deltas, dtype=np.float64)
+    y_arr = np.asarray(measured_mem_effects, dtype=np.float64)
+    calibrated_slope = float(np.dot(x_arr, y_arr) / max(float(np.dot(x_arr, x_arr)), 1e-9))
+    calibrated_errors = np.abs(y_arr - calibrated_slope * x_arr)
+
+    def _calibrated_mem_fn(f: InterventionTransitionFeatures, _svc: str | None = None) -> float:
+        return round(calibrated_slope * (f.replicas_post - f.replicas_pre), 4)
+
+    return {
+        "calibrated": True,
+        "status": "calibrated",
+        "sample_count": len(replica_deltas),
+        "legacy_assumed_mb_per_replica": legacy_assumed_mb_per_replica,
+        "legacy_assumption_mae": round(float(np.mean(legacy_errors)), 6),
+        "calibrated_mb_per_replica": round(calibrated_slope, 6),
+        "calibrated_mae": round(float(np.mean(calibrated_errors)), 6),
+        "mem_effect_fn": _calibrated_mem_fn,
+    }
+
+
+def evaluate_mechanistic_prediction_errors(
+    held_out_pairs: Sequence[InterventionPairObservation | Mapping[str, Any]],
+    *,
+    mem_effect_fn: MemoryEffectFn | None = None,
+    error_effect_fn: ErrorEffectFn | None = None,
+    service_name: str | None = None,
+) -> dict[str, Any]:
+    """Step 8: Measure mechanistic prediction errors using held-out intervention data."""
+    parsed = [InterventionPairObservation.from_mapping(p) for p in held_out_pairs]
+    per_metric: dict[str, dict[str, Any]] = {}
+
+    for metric in _ALL_CANONICAL_OUTPUT_METRICS:
+        errs: list[float] = []
+        abs_errs: list[float] = []
+        sq_errs: list[float] = []
+        epistemic_statuses: set[str] = set()
+
+        for pair in parsed:
+            rec = compute_residual_training_targets(
+                pair,
+                mem_effect_fn=mem_effect_fn,
+                error_effect_fn=error_effect_fn,
+                service_name=service_name,
+            )
+            feats = rec["features"]
+            mech_info = compute_mechanistic_delta(
+                feats,
+                mem_effect_fn=mem_effect_fn,
+                error_effect_fn=error_effect_fn,
+                service_name=service_name,
+            )
+            epistemic_statuses.add(mech_info["effect_epistemic_status"].get(metric, "unavailable"))
+            act_v = rec["tau_actual"].get(metric)
+            mech_v = mech_info["delta"].get(metric)
+            if act_v is None or mech_v is None:
+                continue
+            diff = float(mech_v) - float(act_v)
+            errs.append(diff)
+            abs_errs.append(abs(diff))
+            sq_errs.append(diff ** 2)
+
+        if not abs_errs:
+            per_metric[metric] = {
+                "status": "unavailable",
+                "epistemic_status": sorted(epistemic_statuses)[0] if epistemic_statuses else "unavailable",
+                "sample_count": 0,
+                "mae": None,
+                "rmse": None,
+                "mean_bias": None,
+            }
+        else:
+            per_metric[metric] = {
+                "status": "evaluated",
+                "epistemic_status": sorted(epistemic_statuses)[0] if epistemic_statuses else "assumed",
+                "sample_count": len(abs_errs),
+                "mae": round(float(np.mean(abs_errs)), 6),
+                "rmse": round(float(np.sqrt(np.mean(sq_errs))), 6),
+                "mean_bias": round(float(np.mean(errs)), 6),
+            }
+
+    return {
+        "held_out_pair_count": len(parsed),
+        "per_metric_errors": per_metric,
     }
 
 
@@ -300,14 +475,14 @@ class ResidualEffectModel(Protocol):
 
 
 class ZeroResidualEffectModel:
-    """Fail-closed default residual model used whenever training_eligible=False."""
+    """Fail-closed default residual model used whenever evidence verification is not satisfied."""
 
     def predict_residual(self, features: InterventionTransitionFeatures) -> dict[str, float]:
         return {k: 0.0 for k in _ALL_CANONICAL_OUTPUT_METRICS}
 
 
-class LinearRidgeResidualModel:
-    """Simple, deterministic, inspectable residual model fitted strictly on verified intervention pairs."""
+class LinearRidgeResidualModel(RegularizedLinearResidualModel):
+    """Backwards-compatible alias for RegularizedLinearResidualModel."""
 
     FEATURE_KEYS: tuple[str, ...] = (
         "rel_replica_delta",
@@ -318,42 +493,27 @@ class LinearRidgeResidualModel:
         "db_latency_share_pre",
     )
 
-    def __init__(self, weights: dict[str, list[float]], bias: dict[str, float]) -> None:
-        self.weights = {k: [float(v) for v in vec] for k, vec in weights.items()}
-        self.bias = {k: float(v) for k, v in bias.items()}
-
     @classmethod
     def _featurize(cls, features: InterventionTransitionFeatures) -> np.ndarray:
-        return np.array([float(getattr(features, k)) for k in cls.FEATURE_KEYS], dtype=np.float64)
-
-    def predict_residual(self, features: InterventionTransitionFeatures) -> dict[str, float]:
-        x = self._featurize(features)
-        out: dict[str, float] = {}
-        for metric in _ALL_CANONICAL_OUTPUT_METRICS:
-            if metric in self.weights:
-                w = np.asarray(self.weights[metric], dtype=np.float64)
-                b = self.bias.get(metric, 0.0)
-                val = float(np.dot(w, x) + b)
-                out[metric] = round(val, 6) if np.isfinite(val) else 0.0
-            else:
-                out[metric] = 0.0
-        return out
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "model_type": "LinearRidgeResidualModel",
-            "feature_keys": list(self.FEATURE_KEYS),
-            "weights": self.weights,
-            "bias": self.bias,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "LinearRidgeResidualModel":
-        return cls(weights=payload["weights"], bias=payload["bias"])
+        return featurize_intervention_transition(features)
 
 
-def verify_residual_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
-    """Fail-closed verifier for saved residual effect checkpoints before loading."""
+def verify_residual_checkpoint(
+    checkpoint_dir: str | Path,
+    *,
+    required_category: str | None = None,
+    min_pairs_per_category: int = INITIAL_ELIGIBILITY_MIN_PAIRS_PER_CATEGORY,
+) -> dict[str, Any]:
+    """Step 9 fail-closed verifier checking all 7 activation conditions before activating a residual checkpoint:
+
+    1. Verified dataset provenance (`dataset_provenance_verified` and non-empty `dataset_hash`).
+    2. Sufficient independent intervention pairs for the supported category (`>= min_pairs_per_category`).
+    3. Passed pair-quality validation (`pair_quality_validation_passed` is True).
+    4. Valid grouped train/validation/test splits (`disjoint_episodes_verified` is True, no split leakage).
+    5. Verified residual training targets (`residual_targets_verified` is True).
+    6. Successful held-out evaluation against the mechanistic-only baseline (`beats_mechanistic_only` is True).
+    7. Valid model checkpoint hash and feature schema (`checkpoint_hash` matches SHA-256 and `feature_schema` matches).
+    """
     ckpt = Path(checkpoint_dir)
     issues: list[str] = []
     weights_path = ckpt / "residual_model.json"
@@ -369,43 +529,164 @@ def verify_residual_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
     if issues:
         return {"eval_verified": False, "issues": issues}
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    eval_rep = json.loads(eval_path.read_text(encoding="utf-8"))
+    try:
+        weights_payload = json.loads(weights_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        eval_rep = json.loads(eval_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"eval_verified": False, "issues": [f"corrupted_checkpoint_json:{exc}"]}
 
+    # Condition 7: Valid model checkpoint hash and feature schema
     actual_hash = hashlib.sha256(weights_path.read_bytes()).hexdigest()
     if meta.get("checkpoint_hash") != actual_hash:
         issues.append("checkpoint_hash mismatch")
+
+    saved_schema = tuple(weights_payload.get("feature_schema", meta.get("feature_schema", ())))
+    if saved_schema != RESIDUAL_FEATURE_SCHEMA:
+        issues.append(f"feature_schema mismatch: got {saved_schema}, expected {RESIDUAL_FEATURE_SCHEMA}")
+
+    # Also verify metadata integrity hash if recorded
+    expected_eval_hash = hashlib.sha256(eval_path.read_bytes()).hexdigest()
+    if "evaluation_report_hash" in meta and meta.get("evaluation_report_hash") != expected_eval_hash:
+        issues.append("evaluation_report_hash mismatch")
+
+    # Condition 1: Verified dataset provenance
     if meta.get("training_eligible") is not True:
         issues.append("training_eligible is not True")
+    if meta.get("dataset_provenance_verified") is not True:
+        issues.append("dataset_provenance_verified is not True")
+    if not meta.get("dataset_hash") or len(str(meta.get("dataset_hash", ""))) < 16:
+        issues.append("missing_or_invalid_dataset_hash")
+
+    # Condition 2: Sufficient independent intervention pairs for supported category
+    cat_counts = meta.get("category_pair_counts", {})
+    if not isinstance(cat_counts, dict) or not cat_counts:
+        issues.append("missing_category_pair_counts")
+    else:
+        eligible_cats = [c for c, cnt in cat_counts.items() if int(cnt) >= int(min_pairs_per_category)]
+        if not eligible_cats:
+            issues.append(f"no_category_meets_minimum_pairs({min_pairs_per_category})")
+        if required_category is not None and int(cat_counts.get(required_category, 0)) < int(min_pairs_per_category):
+            issues.append(
+                f"insufficient_pairs_for_category:{required_category}({cat_counts.get(required_category, 0)}<{min_pairs_per_category})"
+            )
+
+    # Condition 3: Passed pair-quality validation
+    if meta.get("pair_quality_validation_passed") is not True:
+        issues.append("pair_quality_validation_passed is not True")
+
+    # Condition 4: Valid grouped train/validation/test splits
     if meta.get("disjoint_episodes_verified") is not True:
         issues.append("disjoint_episodes_verified is not True")
+    split_eps = meta.get("split_episodes", {})
+    tr_ids = set(split_eps.get("train", []))
+    va_ids = set(split_eps.get("val", []))
+    te_ids = set(split_eps.get("test", []))
+    if not tr_ids or not te_ids:
+        issues.append("empty_train_or_test_split_in_metadata")
+    if (tr_ids & te_ids) or (tr_ids & va_ids) or (va_ids & te_ids):
+        issues.append("split_leakage_detected_in_metadata")
+
+    # Condition 5: Verified residual training targets
+    if meta.get("residual_targets_verified") is not True:
+        issues.append("residual_targets_verified is not True")
+
+    # Condition 6: Successful held-out evaluation against mechanistic-only baseline
     if eval_rep.get("beats_mechanistic_only") is not True:
         issues.append("residual model did not improve over mechanistic-only baseline on untouched episodes")
+    if meta.get("eval_verified") is not True:
+        issues.append("metadata eval_verified is not True")
 
-    return {"eval_verified": len(issues) == 0, "issues": issues, "checkpoint_hash": actual_hash, "metadata": meta}
+    return {
+        "eval_verified": len(issues) == 0,
+        "issues": issues,
+        "checkpoint_hash": actual_hash,
+        "metadata": meta,
+        "evaluation_report": eval_rep,
+    }
+
+
+def _coerce_legacy_or_canonical_pair(raw: InterventionPairObservation | Mapping[str, Any], idx: int) -> InterventionPairObservation:
+    """Support both full InterventionPairObservation mappings and legacy pre_state + action + observed_delta dicts."""
+    if isinstance(raw, InterventionPairObservation):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected mapping or InterventionPairObservation, got {type(raw)!r}")
+
+    if "treatment_post" in raw and "control_pre" in raw and "control_post" in raw:
+        return InterventionPairObservation.from_mapping(raw)
+
+    # Convert legacy dict with `episode_id`, `pre_state`, `action`, `observed_delta`
+    ep_id = str(raw.get("pair_id") or raw.get("episode_id") or f"pair_{idx}").strip()
+    pre_state = dict(raw.get("pre_state") or {})
+    action = dict(raw.get("treatment_action") or raw.get("action") or {})
+    obs_delta = dict(raw.get("observed_delta") or {})
+
+    rep_pre = float(pre_state.get("replicas", 1.0) or 1.0)
+    cpu_pre = float(pre_state.get("cpu_limit", 0.5) or 0.5)
+    mem_lim_pre = float(pre_state.get("mem_limit_mb", 256.0) or 256.0)
+    rep_post = float(action.get("replicas", rep_pre))
+    cpu_post = float(action.get("cpu_limit", cpu_pre))
+    mem_lim_post = float(action.get("mem_limit_mb", mem_lim_pre))
+
+    if "intervention_type" in raw and raw["intervention_type"]:
+        iv_type = str(raw["intervention_type"])
+    elif abs(rep_post - rep_pre) > 1e-6 and abs(cpu_post - cpu_pre) > 1e-6:
+        iv_type = "combined_cpu_replica"
+    elif abs(rep_post - rep_pre) > 1e-6:
+        iv_type = "replica_scaling"
+    elif abs(cpu_post - cpu_pre) > 1e-6:
+        iv_type = "cpu_limit_adjustment"
+    elif abs(mem_lim_post - mem_lim_pre) > 1e-6:
+        iv_type = "memory_limit_adjustment"
+    else:
+        iv_type = "no_action"
+
+    ctrl_pre: dict[str, float | None] = {}
+    ctrl_post: dict[str, float | None] = {}
+    treat_post: dict[str, float | None] = {}
+    for m in _ALL_CANONICAL_OUTPUT_METRICS:
+        base_v = pre_state.get(m)
+        ctrl_pre[m] = float(base_v) if base_v is not None else None
+        ctrl_post[m] = float(base_v) if base_v is not None else None
+        if base_v is not None and m in obs_delta and obs_delta[m] is not None:
+            treat_post[m] = float(base_v) + float(obs_delta[m])
+        else:
+            treat_post[m] = None
+
+    return InterventionPairObservation(
+        pair_id=ep_id,
+        treatment_episode_id=str(raw.get("treatment_episode_id") or f"{ep_id}_treatment"),
+        control_episode_id=str(raw.get("control_episode_id") or f"{ep_id}_control"),
+        intervention_type=iv_type,
+        pre_state=pre_state,
+        treatment_action={str(k): float(v) for k, v in action.items() if v is not None},
+        treatment_post=treat_post,
+        control_pre=ctrl_pre,
+        control_post=ctrl_post,
+        sampling_interval=float(raw.get("sampling_interval", 3.0) or 3.0),
+        is_synthetic=bool(raw.get("is_synthetic", False)),
+    )
 
 
 def train_verified_residual_model(
-    paired_episodes: Sequence[dict[str, Any]],
+    paired_episodes: Sequence[InterventionPairObservation | Mapping[str, Any]],
     *,
     output_dir: str | Path,
     training_eligible: bool = False,
     l2_reg: float = 1.0,
     min_episodes: int = 6,
+    min_pairs_per_category: int = INITIAL_ELIGIBILITY_MIN_PAIRS_PER_CATEGORY,
+    mem_effect_fn: MemoryEffectFn | None = None,
+    error_effect_fn: ErrorEffectFn | None = None,
+    service_name: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Guarded 9-step residual training pipeline requiring verified paired intervention episodes.
+    """Guarded residual training pipeline enforcing Steps 1–9 before saving a verified artifact.
 
-    Steps:
-    1. Extract pre-intervention features
-    2. Match treatment and control pairs
-    3. Compute observed residual differences (observed_delta - mechanistic_delta)
-    4. Filter invalid / non-finite / no-action pairs
-    5. Split at episode level (disjoint train / val / test)
-    6. Train residual model strictly when `training_eligible=True`
-    7. Evaluate on untouched test episodes vs mechanistic-only baseline
-    8. Save versioned checkpoint with SHA-256 hash (refusing overwrite)
-    9. Verify checkpoint before returning
+    Raises ValueError if `training_eligible` is False, if any pair fails Step 4 validation
+    (e.g., synthetic labels, duplicate pair_id, invalid latency percentiles), if insufficient
+    independent pairs exist per category, or if residual target calculations fail verification.
     """
     if not training_eligible:
         raise ValueError("Residual training blocked: training_eligible must be True with verified intervention data.")
@@ -414,117 +695,124 @@ def train_verified_residual_model(
     if (out_dir / "residual_model.json").exists():
         raise FileExistsError(f"Refusing to overwrite existing residual checkpoint at {out_dir}")
 
-    # Steps 1-4: Extract features, match treatment/control, compute residual targets, filter invalid pairs
-    valid_samples: list[dict[str, Any]] = []
-    for pair in paired_episodes:
-        ep_id = str(pair.get("episode_id", "")).strip()
-        pre_state = pair.get("pre_state")
-        action = pair.get("action")
-        obs_delta = pair.get("observed_delta")
-        if not ep_id or not isinstance(pre_state, dict) or not isinstance(action, dict) or not isinstance(obs_delta, dict):
-            continue
-        feats = build_intervention_transition_features(pre_state, action)
-        if feats.effect_scope == "no_action":
-            continue
-        mech = compute_mechanistic_delta(feats)["delta"]
-        res_targets: dict[str, float] = {}
-        ok = True
-        for metric in ("cpu_quota_util_pct", "latency_p50_ms", "latency_p90_ms", "request_rate_rps"):
-            if metric not in obs_delta:
-                ok = False
-                break
-            ov = float(obs_delta[metric])
-            mv = float(mech.get(metric) or 0.0)
-            if not (np.isfinite(ov) and np.isfinite(mv)):
-                ok = False
-                break
-            res_targets[metric] = ov - mv
-        if not ok:
-            continue
-        valid_samples.append({"episode_id": ep_id, "features": feats, "residual_targets": res_targets})
+    if not paired_episodes:
+        raise ValueError("Residual training blocked: zero intervention pairs provided.")
 
-    unique_eps = sorted({s["episode_id"] for s in valid_samples})
-    if len(unique_eps) < min_episodes:
+    coerced_pairs = [_coerce_legacy_or_canonical_pair(p, idx) for idx, p in enumerate(paired_episodes)]
+
+    # Step 4: Validate all pairs and reject dataset-level duplicates or synthetic labels
+    pair_val = validate_intervention_pair_dataset(coerced_pairs)
+    if pair_val["dataset_issues"]:
+        raise ValueError(f"Residual training rejected due to dataset validation issues: {pair_val['dataset_issues']}")
+
+    valid_pairs: list[InterventionPairObservation] = pair_val["valid_pairs"]
+    if len(valid_pairs) < max(int(min_episodes), int(min_pairs_per_category)):
         raise ValueError(
-            f"Insufficient valid independent intervention episodes ({len(unique_eps)} < {min_episodes})."
+            f"Insufficient valid independent intervention pairs ({len(valid_pairs)} < "
+            f"{max(int(min_episodes), int(min_pairs_per_category))}); rejected={pair_val['rejected_count']}."
         )
 
-    # Step 5: Episode-level disjoint train/val/test split
-    rng = np.random.default_rng(seed)
-    perm = list(rng.permutation(unique_eps))
-    n_test = max(1, len(perm) // 5)
-    n_val = max(1, len(perm) // 5)
-    test_eps = set(perm[:n_test])
-    val_eps = set(perm[n_test : n_test + n_val])
-    train_eps = set(perm[n_test + n_val :])
-    assert train_eps.isdisjoint(val_eps) and train_eps.isdisjoint(test_eps) and val_eps.isdisjoint(test_eps)
+    # Step 3: Verify per-category minimum independent pair threshold (>= 3)
+    coverage = audit_intervention_pair_coverage(
+        valid_pairs,
+        min_pairs_per_category=min_pairs_per_category,
+    )
+    if not coverage["all_categories_eligible"]:
+        raise ValueError(
+            f"Insufficient independent pairs per intervention category: {coverage['per_category_status']}"
+        )
 
-    tr_samples = [s for s in valid_samples if s["episode_id"] in train_eps]
-    te_samples = [s for s in valid_samples if s["episode_id"] in test_eps]
+    # Step 5: Compute and verify actual & residual targets for all valid pairs
+    for p in valid_pairs:
+        compute_residual_training_targets(
+            p,
+            mem_effect_fn=mem_effect_fn,
+            error_effect_fn=error_effect_fn,
+            service_name=service_name,
+        )
 
-    # Step 6: Fit ridge regression per metric strictly on training episodes
-    X_tr = np.stack([LinearRidgeResidualModel._featurize(s["features"]) for s in tr_samples], axis=0)
-    X_aug = np.hstack([X_tr, np.ones((len(X_tr), 1), dtype=np.float64)])
-    reg_mat = np.eye(X_aug.shape[1], dtype=np.float64) * float(l2_reg)
-    reg_mat[-1, -1] = 0.0  # do not regularize bias
+    # Step 7: Group-based train/val/test split keeping entire intervention pairs together
+    split_bundle = split_intervention_pairs_grouped(valid_pairs, seed=seed)
+    split_audit = split_bundle["split_audit"]
+    if not split_audit["passed"]:
+        raise ValueError(f"Group split validation failed: {split_audit['issues']}")
 
-    weights: dict[str, list[float]] = {}
-    bias: dict[str, float] = {}
-    target_metrics = ("cpu_quota_util_pct", "latency_p50_ms", "latency_p90_ms", "request_rate_rps")
-    for metric in target_metrics:
-        y_vec = np.array([s["residual_targets"][metric] for s in tr_samples], dtype=np.float64)
-        coef = np.linalg.solve(X_aug.T @ X_aug + reg_mat, X_aug.T @ y_vec)
-        weights[metric] = [round(float(v), 8) for v in coef[:-1]]
-        bias[metric] = round(float(coef[-1]), 8)
+    train_pairs = split_bundle["train_pairs"]
+    val_pairs = split_bundle["val_pairs"]
+    test_pairs = split_bundle["test_pairs"]
 
-    model = LinearRidgeResidualModel(weights=weights, bias=bias)
+    dataset_hash = compute_intervention_pairs_hash(valid_pairs)
+    provenance = {
+        "dataset_hash": dataset_hash,
+        "valid_pair_count": len(valid_pairs),
+        "rejected_pair_count": pair_val["rejected_count"],
+        "category_pair_counts": coverage["category_counts"],
+    }
 
-    # Step 7: Evaluate on untouched test episodes vs mechanistic-only baseline (zero residual)
-    mech_errs: list[float] = []
-    res_errs: list[float] = []
-    for s in te_samples:
-        pred_r = model.predict_residual(s["features"])
-        for metric in target_metrics:
-            true_r = s["residual_targets"][metric]
-            mech_errs.append(abs(true_r))
-            res_errs.append(abs(true_r - pred_r[metric]))
-    mech_mae = float(np.mean(mech_errs))
-    res_mae = float(np.mean(res_errs))
+    # Step 6: Fit regularized linear residual model strictly on training pairs
+    fit_result = fit_regularized_residual_model(
+        train_pairs,
+        l2_reg=l2_reg,
+        mem_effect_fn=mem_effect_fn,
+        error_effect_fn=error_effect_fn,
+        service_name=service_name,
+        dataset_provenance=provenance,
+    )
+    model: RegularizedLinearResidualModel = fit_result["model"]
 
-    # Step 8: Save versioned checkpoint with SHA-256 hash
+    # Step 7: Evaluate on untouched held-out test pairs against Baseline-only and Mechanistic-only
+    eval_report = evaluate_counterfactual_residual_models(
+        test_pairs,
+        model,
+        mem_effect_fn=mem_effect_fn,
+        error_effect_fn=error_effect_fn,
+        service_name=service_name,
+    )
+    eval_report["test_episode_count"] = len(test_pairs)
+    eval_report["test_sample_count"] = len(test_pairs)
+
+    # Step 8 & 9: Save versioned checkpoint with SHA-256 hashes and full verification metadata
     out_dir.mkdir(parents=True, exist_ok=True)
     weights_path = out_dir / "residual_model.json"
     weights_path.write_text(json.dumps(model.to_dict(), indent=2), encoding="utf-8")
     ckpt_hash = hashlib.sha256(weights_path.read_bytes()).hexdigest()
 
-    eval_report = {
-        "test_episode_count": len(test_eps),
-        "test_sample_count": len(te_samples),
-        "mechanistic_only_mae": round(mech_mae, 6),
-        "hybrid_with_residual_mae": round(res_mae, 6),
-        "beats_mechanistic_only": bool(res_mae < mech_mae),
-    }
-    (out_dir / "evaluation_report.json").write_text(json.dumps(eval_report, indent=2), encoding="utf-8")
+    eval_path = out_dir / "evaluation_report.json"
+    eval_path.write_text(json.dumps(eval_report, indent=2), encoding="utf-8")
+    eval_hash = hashlib.sha256(eval_path.read_bytes()).hexdigest()
+
     metadata = {
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "model_name": "CausalTwin-HybridResidualEffect",
+        "model_architecture": model.MODEL_ARCHITECTURE,
+        "feature_schema": list(model.FEATURE_SCHEMA),
+        "supported_metrics": list(model.supported_metrics),
+        "unsupported_metrics": list(model.unsupported_metrics),
+        "supported_categories": list(model.supported_categories),
         "checkpoint_hash": ckpt_hash,
+        "evaluation_report_hash": eval_hash,
+        "dataset_hash": dataset_hash,
+        "dataset_provenance_verified": True,
         "training_eligible": True,
-        "disjoint_episodes_verified": True,
+        "pair_quality_validation_passed": True,
+        "disjoint_episodes_verified": bool(split_audit["passed"]),
+        "residual_targets_verified": True,
+        "category_pair_counts": coverage["category_counts"],
+        "min_pairs_per_category": int(min_pairs_per_category),
         "split_episodes": {
-            "train": sorted(train_eps),
-            "val": sorted(val_eps),
-            "test": sorted(test_eps),
+            "train": sorted(p.pair_id for p in train_pairs),
+            "val": sorted(p.pair_id for p in val_pairs),
+            "test": sorted(p.pair_id for p in test_pairs),
         },
         "eval_verified": bool(eval_report["beats_mechanistic_only"]),
     }
     (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    # Step 9: Verify checkpoint before returning
-    verification = verify_residual_checkpoint(out_dir)
+    verification = verify_residual_checkpoint(out_dir, min_pairs_per_category=min_pairs_per_category)
     return {
         "checkpoint_dir": str(out_dir),
         "checkpoint_hash": ckpt_hash,
+        "model": model,
         "evaluation_report": eval_report,
         "verification": verification,
     }
@@ -649,7 +937,6 @@ class CloudLSTMObservationalProvider:
             y0_baseline[canonical_key] = float(np.mean(preds[0, :, idx]))
             metric_availability[canonical_key] = "forecasted_by_cloudlstm"
 
-        # Handle metrics not forecasted by CloudLSTM without silently echoing pre_state as learned forecasts
         secondary_out = (
             self.secondary_forecaster(pre_state or {}, prediction_length)
             if self.secondary_forecaster is not None
@@ -707,7 +994,16 @@ def _emit_counterfactual_inference_telemetry(**kwargs: Any) -> None:
 
 
 class HybridCounterfactualPredictor:
-    """Predict post-intervention outcomes: Y^(1) = Y^(0) + Delta_Y_mech + tau_residual."""
+    """Predict post-intervention outcomes: Y^(1) = Y^(0) + Delta_Y_mech + tau_residual.
+
+    Step 1 & Step 9 guarantees:
+    - Uses `ZeroResidualEffectModel` by default and whenever any of the 7 evidence-verification
+      conditions fails.
+    - A manually supplied `residual_model` cannot bypass evidence validation: activation requires
+      a verified checkpoint artifact (`residual_checkpoint_dir`) that passes `verify_residual_checkpoint`.
+    - Rejects `latency_p95` substitutions in `chronos_targets`.
+    - Preserves full time-dependent `y0_trajectory` without collapsing it into a scalar average.
+    """
 
     def __init__(
         self,
@@ -717,30 +1013,75 @@ class HybridCounterfactualPredictor:
         cloudlstm_provider: CloudLSTMObservationalProvider | None = None,
         y0_provider: str = "chronos2",
         residual_model: ResidualEffectModel | None = None,
+        residual_checkpoint_dir: str | Path | None = None,
         training_eligible: bool = False,
         eval_verified: bool = False,
         checkpoint_hash: str | None = None,
         mem_effect_fn: MemoryEffectFn | None = None,
         error_effect_fn: ErrorEffectFn | None = None,
         service_name: str | None = None,
+        min_pairs_per_category: int = INITIAL_ELIGIBILITY_MIN_PAIRS_PER_CATEGORY,
     ) -> None:
         if y0_provider not in {"chronos2", "cloudlstm"}:
             raise ValueError(f"Unsupported y0_provider '{y0_provider}'; expected 'chronos2' or 'cloudlstm'.")
+
+        # Step 8: Validate Chronos target schema and prohibit latency_p95 mapping
+        validate_canonical_target_schema(chronos_targets, require_latency_p90=False)
+        if any(t in PROHIBITED_SUBSTITUTE_TARGETS for t in chronos_targets):
+            raise ValueError(
+                f"Incompatible Chronos target schema {list(chronos_targets)}: latency_p95 must never be mapped to P50/P90."
+            )
+
         self.y0_provider = y0_provider
         self.chronos_pipe = chronos_pipe
         self.chronos_targets = tuple(chronos_targets)
         self.cloudlstm_provider = cloudlstm_provider
-        self.training_eligible = bool(training_eligible)
-        self.eval_verified = bool(eval_verified)
-        self.checkpoint_hash = checkpoint_hash
         self.mem_effect_fn = mem_effect_fn
         self.error_effect_fn = error_effect_fn
         self.service_name = service_name
-        # Fail-closed: force zero residual model whenever training_eligible is False
-        self.residual_model: ResidualEffectModel = (
-            residual_model if (self.training_eligible and residual_model is not None) else ZeroResidualEffectModel()
-        )
-        self.residual_active = bool(self.training_eligible and residual_model is not None)
+        self.min_pairs_per_category = int(min_pairs_per_category)
+
+        # Step 1 & Step 9: Validated model-artifact gate
+        self.residual_model: ResidualEffectModel = ZeroResidualEffectModel()
+        self.residual_active: bool = False
+        self.residual_activation_status: str = "disabled_default_zero_residual"
+        self.residual_activation_reasons: list[str] = []
+        self.training_eligible: bool = False
+        self.eval_verified: bool = False
+        self.checkpoint_hash: str | None = checkpoint_hash
+        self.supported_categories: tuple[str, ...] = ()
+
+        if residual_checkpoint_dir is not None:
+            gate = verify_residual_checkpoint(
+                residual_checkpoint_dir,
+                min_pairs_per_category=self.min_pairs_per_category,
+            )
+            if gate["eval_verified"] and training_eligible is not False:
+                weights_file = Path(residual_checkpoint_dir) / "residual_model.json"
+                loaded_model = RegularizedLinearResidualModel.from_dict(
+                    json.loads(weights_file.read_text(encoding="utf-8"))
+                )
+                self.residual_model = loaded_model
+                self.residual_active = True
+                self.training_eligible = True
+                self.eval_verified = True
+                self.checkpoint_hash = gate["checkpoint_hash"]
+                self.supported_categories = loaded_model.supported_categories
+                self.residual_activation_status = "activated_verified_checkpoint"
+            else:
+                reasons = list(gate.get("issues", []))
+                if training_eligible is False:
+                    reasons.append("caller_set_training_eligible_false")
+                self.residual_activation_status = "disabled_failed_artifact_verification"
+                self.residual_activation_reasons = reasons
+        elif residual_model is not None:
+            # Step 1 & Step 9: A manually supplied residual model cannot bypass evidence validation.
+            self.residual_activation_status = "disabled_unverified_manual_residual_model"
+            self.residual_activation_reasons = [
+                "manual_residual_model_rejected:requires_verified_residual_checkpoint_dir"
+            ]
+        else:
+            self.residual_activation_reasons = ["no_verified_residual_checkpoint_supplied"]
 
     def predict_counterfactual(
         self,
@@ -748,11 +1089,13 @@ class HybridCounterfactualPredictor:
         pre_state: dict[str, float | None],
         action: dict[str, float],
         y0_baseline: dict[str, float] | None = None,
+        y0_trajectory_input: dict[str, Sequence[float]] | None = None,
         target_history: np.ndarray | None = None,
         past_covariates: dict[str, np.ndarray] | None = None,
         cloudlstm_context: np.ndarray | None = None,
         cloudlstm_mask: np.ndarray | None = None,
         prediction_length: int = PRED_LEN,
+        intervention_type: str | None = None,
     ) -> dict[str, Any]:
         """Compute Y^(1) = Y^(0) + Delta_Y_mech + tau_residual, preserving full horizon trajectories."""
         import time
@@ -765,7 +1108,28 @@ class HybridCounterfactualPredictor:
             error_effect_fn=self.error_effect_fn,
             service_name=self.service_name,
         )
-        tau_res = self.residual_model.predict_residual(features)
+
+        # Check whether active residual model supports the requested intervention category
+        category_supported = True
+        if (
+            self.residual_active
+            and intervention_type is not None
+            and self.supported_categories
+            and intervention_type not in self.supported_categories
+        ):
+            category_supported = False
+
+        effective_residual_active = bool(self.residual_active and category_supported)
+        if not effective_residual_active:
+            tau_res = {k: 0.0 for k in _ALL_CANONICAL_OUTPUT_METRICS}
+            residual_metric_status = {k: "zero_residual_fallback" for k in _ALL_CANONICAL_OUTPUT_METRICS}
+        elif hasattr(self.residual_model, "predict_residual_with_status"):
+            res_detail = self.residual_model.predict_residual_with_status(features)  # type: ignore[attr-defined]
+            tau_res = res_detail["residual"]
+            residual_metric_status = res_detail["metric_status"]
+        else:
+            tau_res = self.residual_model.predict_residual(features)
+            residual_metric_status = {k: "learned_residual_active" for k in _ALL_CANONICAL_OUTPUT_METRICS}
 
         y0_trajectory: dict[str, list[float]] = {}
         y0_metric_availability: dict[str, str] = {}
@@ -774,7 +1138,7 @@ class HybridCounterfactualPredictor:
         observed_device = "cpu"
         observed_dtype = "float32"
 
-        if y0_baseline is None:
+        if y0_baseline is None and y0_trajectory_input is None:
             if self.y0_provider == "cloudlstm":
                 if self.cloudlstm_provider is None or cloudlstm_context is None:
                     raise ValueError("y0_provider='cloudlstm' requires cloudlstm_provider and cloudlstm_context.")
@@ -787,7 +1151,7 @@ class HybridCounterfactualPredictor:
                 y0_baseline = lstm_out["y0_baseline"]
                 y0_trajectory = lstm_out["y0_trajectory"]
                 y0_metric_availability = lstm_out["metric_availability"]
-                unavailable_metrics = lstm_out["unavailable_metrics"]
+                unavailable_metrics = list(lstm_out["unavailable_metrics"])
                 observed_input_shape = list(lstm_out.get("input_shape", []))
                 observed_device = str(self.cloudlstm_provider.device)
             elif self.chronos_pipe is not None and target_history is not None and past_covariates is not None:
@@ -813,46 +1177,91 @@ class HybridCounterfactualPredictor:
                         y0_metric_availability[req_key] = "unavailable_not_in_chronos_schema"
                         unavailable_metrics.append(req_key)
             else:
-                # Explicit persistence baseline Y^(0) when no forecaster is attached
-                y0_baseline = {
-                    "cpu_quota_util_pct": features.cpu_util_pre,
-                    "mem_mb": features.mem_mb_pre,
-                    "latency_p50_ms": features.latency_p50_ms_pre,
-                    "latency_p90_ms": features.latency_p90_ms_pre,
-                    "error_rate_pct": features.error_rate_pct_pre,
-                    "request_rate_rps": features.rps_pre,
+                # Explicit persistence baseline Y^(0) when no forecaster is attached;
+                # do NOT convert missing pre_state measurements (None/NaN) to 0.0!
+                raw_persistence_map = {
+                    "cpu_quota_util_pct": pre_state.get("cpu_quota_util_pct"),
+                    "mem_mb": pre_state.get("mem_mb"),
+                    "latency_p50_ms": pre_state.get("latency_p50_ms"),
+                    "latency_p90_ms": pre_state.get("latency_p90_ms"),
+                    "error_rate_pct": pre_state.get("error_rate_pct"),
+                    "request_rate_rps": pre_state.get("request_rate_rps"),
                 }
+                y0_baseline = {}
+                for k, raw_v in raw_persistence_map.items():
+                    if raw_v is None or not np.isfinite(float(raw_v)):
+                        y0_metric_availability[k] = "unavailable_unmeasured_in_pre_state"
+                        unavailable_metrics.append(k)
+                    else:
+                        f_v = float(raw_v)
+                        y0_baseline[k] = round(f_v, 4)
+                        y0_trajectory[k] = [round(f_v, 6)] * prediction_length
+                        y0_metric_availability[k] = "persistence_fallback"
+        else:
+            if y0_trajectory_input is not None:
+                y0_baseline = dict(y0_baseline or {})
+                for k, seq in y0_trajectory_input.items():
+                    traj_list = [round(float(v), 6) for v in seq]
+                    y0_trajectory[k] = traj_list
+                    if k not in y0_baseline and traj_list:
+                        y0_baseline[k] = float(np.mean(traj_list))
+                    y0_metric_availability[k] = "caller_supplied_trajectory"
+            elif y0_baseline is not None:
                 for k, v in y0_baseline.items():
                     y0_trajectory[k] = [round(float(v), 6)] * prediction_length
-                    y0_metric_availability[k] = "persistence_fallback"
-        else:
-            for k, v in y0_baseline.items():
-                y0_trajectory[k] = [round(float(v), 6)] * prediction_length
-                y0_metric_availability[k] = "caller_supplied_baseline"
+                    y0_metric_availability[k] = "caller_supplied_baseline"
 
         y1_pred: dict[str, float | None] = {}
         y1_trajectory: dict[str, list[float]] = {}
-        output_keys = list(dict.fromkeys([*_ALL_CANONICAL_OUTPUT_METRICS, *y0_baseline.keys()]))
+        predicted_intervention_effect: dict[str, float | None] = {}
+        prediction_metric_status: dict[str, str] = {}
+
+        output_keys = list(dict.fromkeys([*_ALL_CANONICAL_OUTPUT_METRICS, *(y0_baseline or {}).keys()]))
         for k in output_keys:
-            if k not in y0_baseline:
+            if k not in _ALL_CANONICAL_OUTPUT_METRICS:
                 y1_pred[k] = None
+                predicted_intervention_effect[k] = None
+                prediction_metric_status[k] = "unavailable_unsupported_target_measurement"
+                if k not in unavailable_metrics:
+                    unavailable_metrics.append(k)
                 continue
+
+            if y0_baseline is None or k not in y0_baseline:
+                y1_pred[k] = None
+                predicted_intervention_effect[k] = None
+                prediction_metric_status[k] = "unavailable_missing_baseline"
+                if k not in unavailable_metrics:
+                    unavailable_metrics.append(k)
+                continue
+
             base_val = float(y0_baseline[k])
             mech_val = mech["delta"].get(k)
             res_val = float(tau_res.get(k, 0.0))
-            if mech_val is None and not self.residual_active:
-                # Mechanistic effect uncalibrated and residual inactive: preserve baseline numeric
-                # value while effect_availability explicitly discloses "unverified_unavailable".
+            res_supported = residual_metric_status.get(k) == "learned_residual_active"
+
+            if mech_val is None and not res_supported:
+                # Mechanistic effect uncalibrated and no learned residual for this metric:
+                # disclose effect as None / unavailable while keeping baseline reference in y1_pred
+                predicted_intervention_effect[k] = None
+                prediction_metric_status[k] = "unavailable_uncalibrated_effect"
                 total_delta = 0.0
             else:
-                total_delta = float(mech_val or 0.0) + res_val
+                total_delta = float(mech_val or 0.0) + (res_val if res_supported else 0.0)
+                predicted_intervention_effect[k] = round(total_delta, 4)
+                prediction_metric_status[k] = (
+                    "hybrid_verified_prediction"
+                    if res_supported
+                    else ("no_action" if features.effect_scope == "no_action" else "mechanistic_only_prediction")
+                )
+
             y1_pred[k] = round(base_val + total_delta, 4)
             if k in y0_trajectory:
+                # Preserve the full time-dependent baseline trajectory step-by-step
                 y1_trajectory[k] = [round(float(step_val) + total_delta, 4) for step_val in y0_trajectory[k]]
 
         prediction_latency = time.perf_counter() - t0
-        prediction_type = "learned_causal_residual" if self.residual_active else "mechanistic_estimate"
-        approved_for_recommendation = bool(self.eval_verified and self.residual_active)
+        prediction_type = "learned_causal_residual" if effective_residual_active else "mechanistic_estimate"
+        approved_for_recommendation = bool(self.eval_verified and effective_residual_active)
         _emit_counterfactual_inference_telemetry(
             model_name=f"hybrid_counterfactual_{self.y0_provider}",
             checkpoint_hash=self.checkpoint_hash,
@@ -862,7 +1271,7 @@ class HybridCounterfactualPredictor:
             dtype=observed_dtype,
             prediction_latency=prediction_latency,
             eval_verified=self.eval_verified,
-            residual_active=self.residual_active,
+            residual_active=effective_residual_active,
             extra_attributes={"prediction_type": prediction_type},
         )
         return {
@@ -870,7 +1279,13 @@ class HybridCounterfactualPredictor:
             "eval_verified": self.eval_verified,
             "approved_for_recommendation": approved_for_recommendation,
             "effect_scope": features.effect_scope,
-            "residual_active": self.residual_active,
+            "residual_active": effective_residual_active,
+            "residual_activation_status": (
+                self.residual_activation_status
+                if category_supported
+                else f"disabled_unsupported_category:{intervention_type}"
+            ),
+            "residual_activation_reasons": list(self.residual_activation_reasons),
             "prediction_horizon": int(prediction_length),
             "db_contention_gated": mech["db_contention_gated"],
             "gate_reason": mech["gate_reason"],
@@ -878,6 +1293,9 @@ class HybridCounterfactualPredictor:
             "y0_metric_availability": y0_metric_availability,
             "unavailable_metrics": unavailable_metrics,
             "effect_availability": mech["effect_availability"],
+            "effect_epistemic_status": mech["effect_epistemic_status"],
+            "prediction_metric_status": prediction_metric_status,
+            "predicted_intervention_effect": predicted_intervention_effect,
             "features": features.to_dict(),
             "y0_baseline": y0_baseline,
             "y0_trajectory": y0_trajectory,
@@ -886,3 +1304,96 @@ class HybridCounterfactualPredictor:
             "y1_predicted": y1_pred,
             "y1_trajectory": y1_trajectory,
         }
+
+
+def audit_counterfactual_mechanistic_and_evidence_readiness(
+    paired_episodes: Sequence[InterventionPairObservation | Mapping[str, Any]] = (),
+    *,
+    residual_checkpoint_dir: str | Path | None = None,
+    min_pairs_per_category: int = INITIAL_ELIGIBILITY_MIN_PAIRS_PER_CATEGORY,
+) -> dict[str, Any]:
+    """Validate mechanistic directionality assumptions and audit matched intervention pair evidence.
+
+    Verifies:
+      1. Mechanistic directionality: scaling replicas up or increasing CPU limits under CPU pressure
+         reduces predicted CPU quota utilization and latency (monotone improvement), while no-action
+         produces zero mechanistic delta.
+      2. Uncalibrated metrics (`mem_mb`, `error_rate_pct`) return `None` (`unverified_unavailable`)
+         rather than fabricated zeros.
+      3. Paired intervention evidence sufficiency across all 4 canonical categories before any
+         learned residual model can be activated.
+    """
+
+    ref_pre = {
+        "replicas": 2.0,
+        "cpu_limit": 1.0,
+        "mem_limit_mb": 512.0,
+        "cpu_quota_util_pct": 82.0,
+        "mem_mb": 256.0,
+        "latency_p50_ms": 65.0,
+        "latency_p90_ms": 120.0,
+        "error_rate_pct": 0.8,
+        "request_rate_rps": 110.0,
+        "db_response_ms": 6.0,
+    }
+    no_act_mech = compute_mechanistic_delta(build_intervention_transition_features(ref_pre, {}))
+    rep_up_mech = compute_mechanistic_delta(build_intervention_transition_features(ref_pre, {"replicas": 4.0}))
+    cpu_up_mech = compute_mechanistic_delta(build_intervention_transition_features(ref_pre, {"cpu_limit": 2.0}))
+
+    mechanistic_checks = {
+        "no_action_zero_delta": all(
+            v == 0.0 for k, v in no_act_mech["delta"].items() if k in ("cpu_quota_util_pct", "latency_p50_ms", "latency_p90_ms")
+        ),
+        "replica_scaleup_reduces_cpu_and_latency": bool(
+            float(rep_up_mech["delta"]["cpu_quota_util_pct"]) < 0.0
+            and float(rep_up_mech["delta"]["latency_p90_ms"]) < 0.0
+        ),
+        "cpu_scaleup_reduces_cpu_and_latency": bool(
+            float(cpu_up_mech["delta"]["cpu_quota_util_pct"]) < 0.0
+            and float(cpu_up_mech["delta"]["latency_p90_ms"]) < 0.0
+        ),
+        "uncalibrated_mem_and_error_explicitly_none": bool(
+            rep_up_mech["delta"]["mem_mb"] is None
+            and rep_up_mech["delta"]["error_rate_pct"] is None
+            and rep_up_mech["effect_availability"]["mem_mb"] == "unverified_unavailable"
+            and rep_up_mech["effect_availability"]["error_rate_pct"] == "unverified_unavailable"
+        ),
+    }
+    mechanistic_valid = all(mechanistic_checks.values())
+
+    coerced = [_coerce_legacy_or_canonical_pair(p, idx) for idx, p in enumerate(paired_episodes)]
+    pair_val = validate_intervention_pair_dataset(coerced) if coerced else {
+        "valid_pairs": [],
+        "rejected_count": 0,
+        "dataset_issues": ["no_intervention_pairs_supplied"],
+    }
+    coverage = audit_intervention_pair_coverage(
+        pair_val["valid_pairs"],
+        min_pairs_per_category=min_pairs_per_category,
+    )
+
+    residual_ver = (
+        verify_residual_checkpoint(residual_checkpoint_dir, min_pairs_per_category=min_pairs_per_category)
+        if residual_checkpoint_dir is not None and Path(residual_checkpoint_dir).exists()
+        else {"eval_verified": False, "issues": ["no verified residual checkpoint present"]}
+    )
+
+    evidence_sufficient = bool(
+        len(pair_val["dataset_issues"]) == 0
+        and coverage["all_categories_eligible"]
+    )
+    residual_active = bool(evidence_sufficient and residual_ver.get("eval_verified", False))
+
+    return {
+        "mechanistic_assumptions_verified": mechanistic_valid,
+        "mechanistic_checks": mechanistic_checks,
+        "valid_independent_pairs": len(pair_val["valid_pairs"]),
+        "rejected_pairs": pair_val["rejected_count"],
+        "category_coverage": coverage,
+        "evidence_sufficient_for_residual_training": evidence_sufficient,
+        "residual_checkpoint_verified": bool(residual_ver.get("eval_verified", False)),
+        "residual_active": residual_active,
+        "active_fallback": "RegularizedLinearResidualModel" if residual_active else "ZeroResidualEffectModel",
+        "approved_for_recommendation": residual_active,
+    }
+

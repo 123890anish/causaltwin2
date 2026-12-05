@@ -136,6 +136,8 @@ def load_evidence_bundle(
             "decision_id": decision_id,
             "server_verification_status": verification.status,
             "server_verification_issues": list(verification.issues),
+            "ranker_eval_verified": verification.ranker_verified,
+            "forecast_eval_verified": verification.forecast_eval_verified,
         },
     )
 

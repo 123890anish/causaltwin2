@@ -244,13 +244,129 @@ def _load_scaler_from_dict(payload: dict[str, Any]) -> TrainOnlyStandardScaler |
     return TrainOnlyStandardScaler.from_dict(payload)
 
 
+FORBIDDEN_EXTERNAL_LSTM_IDENTIFIERS: tuple[str, ...] = (
+    "datasynthis_ml_jobtask",
+    "datasynthis",
+    "tsla",
+    "tesla",
+    "stock_price",
+)
+
+FORBIDDEN_FINANCIAL_FEATURES: frozenset[str] = frozenset(
+    {
+        "open",
+        "high",
+        "low",
+        "close",
+        "adj close",
+        "adj_close",
+        "volume",
+        "tsla",
+        "sma",
+        "ema",
+        "rsi",
+        "macd",
+    }
+)
+
+
+def validate_cloudlstm_checkpoint_compatibility(
+    checkpoint_dir: str | Path,
+    *,
+    config_payload: dict[str, Any] | None = None,
+    metadata_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reject incompatible external checkpoints such as the DataSynthis_ML_JobTask Tesla stock model.
+
+    The external DataSynthis_ML_JobTask checkpoint expects:
+      * 10 financial input features
+      * 60 historical time steps
+      * 1 scalar stock-price prediction
+    It is incompatible with CausalTwin cloud telemetry forecasting (4 features:
+    cpu, mem, latency_p50, latency_p90; multi-step horizon).
+    """
+
+    ckpt_dir = Path(checkpoint_dir)
+    issues: list[str] = []
+    path_lower = str(ckpt_dir).lower()
+    if any(token in path_lower for token in FORBIDDEN_EXTERNAL_LSTM_IDENTIFIERS):
+        issues.append(
+            f"checkpoint path '{ckpt_dir}' references forbidden external stock-price model "
+            "(DataSynthis_ML_JobTask / Tesla stock forecaster)"
+        )
+
+    if (ckpt_dir / "pytorch_model.bin").exists() and not (ckpt_dir / "model.pt").exists():
+        issues.append(
+            "external pytorch_model.bin artifact detected without CausalTwin CloudLSTM model.pt bundle"
+        )
+
+    cfg = config_payload
+    if cfg is None and (ckpt_dir / "config.json").exists():
+        try:
+            cfg = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"unreadable config.json: {exc}")
+
+    if isinstance(cfg, dict):
+        in_dim = cfg.get("input_dim", cfg.get("input_size", cfg.get("n_features")))
+        ctx_len = cfg.get("context_length", cfg.get("seq_length", cfg.get("sequence_length")))
+        out_dim = cfg.get("output_dim", cfg.get("output_size"))
+        horizon = cfg.get("prediction_horizon", cfg.get("horizon"))
+        if in_dim == 10 and ctx_len == 60 and (out_dim == 1 or horizon == 1):
+            issues.append(
+                "incompatible external LSTM signature (input_dim=10, seq_length=60, scalar output=1) "
+                "matches DataSynthis_ML_JobTask Tesla stock-price model"
+            )
+        if in_dim is not None and int(in_dim) != 4:
+            issues.append(f"incompatible CloudLSTM input_dim={in_dim} (expected 4 cloud telemetry features)")
+        if out_dim is not None and int(out_dim) != 4:
+            issues.append(f"incompatible CloudLSTM output_dim={out_dim} (expected 4 cloud telemetry targets)")
+
+        raw_feats = (
+            cfg.get("input_features")
+            or cfg.get("target_features")
+            or cfg.get("features")
+            or cfg.get("feature_columns")
+            or []
+        )
+        if isinstance(raw_feats, (list, tuple)):
+            fin_matches = [
+                str(f) for f in raw_feats if str(f).strip().lower() in FORBIDDEN_FINANCIAL_FEATURES
+            ]
+            if fin_matches:
+                issues.append(
+                    f"financial stock-price features detected in checkpoint config: {fin_matches}"
+                )
+
+    meta = metadata_payload
+    if meta is None and (ckpt_dir / "model_metadata.json").exists():
+        try:
+            meta = json.loads((ckpt_dir / "model_metadata.json").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            meta = None
+    if isinstance(meta, dict):
+        meta_text = json.dumps(meta).lower()
+        if any(token in meta_text for token in FORBIDDEN_EXTERNAL_LSTM_IDENTIFIERS):
+            issues.append("metadata references incompatible external DataSynthis_ML_JobTask / TSLA stock model")
+
+    return {
+        "compatible": len(issues) == 0,
+        "issues": issues,
+    }
+
+
 def load_cloudlstm_checkpoint(
     checkpoint_dir: str | Path,
     *,
     device: str = "cpu",
 ) -> tuple[CloudLSTMWithAttention, Any, dict[str, Any]]:
-    """Safely load CloudLSTM checkpoint with weights_only=True and strict state_dict matching."""
+    """Safely load CloudLSTM checkpoint with weights_only=True, compatibility checks, and strict state_dict matching."""
     ckpt_dir = Path(checkpoint_dir)
+    compat = validate_cloudlstm_checkpoint_compatibility(ckpt_dir)
+    if not compat["compatible"]:
+        raise ValueError(
+            "Incompatible LSTM checkpoint rejected: " + "; ".join(compat["issues"])
+        )
     cfg = CloudLSTMConfig.from_dict(json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8")))
     scaler = _load_scaler_from_dict(
         json.loads((ckpt_dir / "normalization.json").read_text(encoding="utf-8"))

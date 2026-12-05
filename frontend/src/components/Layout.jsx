@@ -4,7 +4,7 @@ import { useAuth } from "../context/AuthContext";
 const NAV_ITEMS = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "telemetry", label: "Telemetry", icon: Activity },
-  { id: "causal-chat", label: "Causal Chat (Soon)", icon: Bot },
+  { id: "causal-chat", label: "Qwen3 Decision Engine", icon: Bot },
 ];
 
 export function Layout({ activeTab, onTabChange, children }) {
@@ -47,8 +47,10 @@ export function Layout({ activeTab, onTabChange, children }) {
 
       <div className="main-area">
         <header className="topbar">
-          <div style={{ fontWeight: 600 }}>Digital Twin Telemetry &amp; Observability</div>
-          <span className="pill pill-stub">Phase 1 · Foundation</span>
+          <div style={{ fontWeight: 600 }}>
+            Cloud Microservices Observability &amp; Qwen3-1.7B MCDA Decision Engine
+          </div>
+          <span className="pill pill-stub">Qwen/Qwen3-1.7B · 9-Criterion MCDA</span>
         </header>
         <main className="content">{children}</main>
       </div>

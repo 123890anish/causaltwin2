@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from chronous.dataset import (
+    audit_dataset_quality_and_actions,
     audit_group_split,
     clean_and_resample,
     compute_dataset_hash,
@@ -25,14 +26,23 @@ from chronous.evaluate import (
     evaluate_pipeline_normalized,
     run_chronos_ablation_experiments,
 )
-from chronous.schemas import ACTIONS, CTX_LEN, PRED_LEN, QUANTILES, TARGETS, DatasetPurpose
+from chronous.schemas import (
+    ACTIONS,
+    CTX_LEN,
+    PRED_LEN,
+    QUANTILES,
+    TARGETS,
+    DatasetPurpose,
+    ModelingTask,
+    compute_window_durations,
+)
 from chronous.train import (
     finetune_chronos2_lora,
     load_chronos2_pipeline,
     save_versioned_model,
     strip_covariates,
 )
-from chronous.windows import build_chronos_inputs
+from chronous.windows import build_chronos_inputs, validate_window_configuration
 
 
 def run_training_pipeline(
@@ -45,14 +55,21 @@ def run_training_pipeline(
     batch_size: int = 16,
     max_archives: int | None = 5,
     freq: str = "60s",
+    ctx_len: int = CTX_LEN,
+    pred_len: int = PRED_LEN,
     min_len: int = 64,
     seed: int = 42,
 ) -> dict[str, object]:
-    """Run provenance -> clean -> group split -> train-only stats -> A/B/C ablation -> versioned save."""
+    """Run provenance -> clean -> quality audit -> group split -> train-only stats -> A/B/C ablation -> versioned save."""
     inferred_purpose = dataset_purpose or (
         DatasetPurpose.FAULT_TELEMETRY.value
         if "rcaeval" in str(data_dir).lower()
         else DatasetPurpose.OBSERVATIONAL.value
+    )
+    modeling_task = (
+        ModelingTask.INTERVENTION_EFFECT_PREDICTION.value
+        if for_intervention_learning
+        else ModelingTask.OBSERVATIONAL_FORECASTING.value
     )
     prov_ok, prov_reason, _ = validate_chronos_dataset_provenance(
         data_dir,
@@ -70,14 +87,26 @@ def run_training_pipeline(
     if raw_df.empty:
         raise RuntimeError(f"No metric records loaded from {data_dir}.")
 
-    clean_df = clean_and_resample(raw_df, freq=freq, min_len=min_len)
+    effective_min_len = max(int(min_len), int(ctx_len) + int(pred_len))
+    clean_df = clean_and_resample(raw_df, freq=freq, min_len=effective_min_len)
     if clean_df.empty:
-        raise RuntimeError("No series met min_len after cleaning and resampling.")
+        raise RuntimeError(
+            f"No series met required length >= ctx_len + pred_len ({effective_min_len}) after cleaning and resampling."
+        )
 
+    window_validation = validate_window_configuration(
+        clean_df, ctx_len=ctx_len, pred_len=pred_len, freq=freq
+    )
+    if not window_validation["passed"]:
+        raise ValueError(f"Window configuration invalid: {window_validation['issues']}")
+
+    quality_audit = audit_dataset_quality_and_actions(clean_df)
     boundary_check = validate_action_boundary_change(clean_df)
-    if for_intervention_learning and not boundary_check["passed"]:
+    if for_intervention_learning and (
+        not boundary_check["passed"] or not quality_audit["eligible_for_intervention_training"]
+    ):
         raise ValueError(
-            f"Cannot train intervention-effect model without real action changes: {boundary_check['reason']}"
+            f"Cannot train intervention-effect model without real measured action variation: {boundary_check['reason']}"
         )
 
     data_hash = compute_dataset_hash(clean_df)
@@ -91,13 +120,32 @@ def run_training_pipeline(
 
     train_in = build_chronos_inputs(
         train_df,
+        ctx_len=ctx_len,
+        pred_len=pred_len,
+        freq=freq,
         windows_per_series=20,
         seed=seed,
         require_real_action_changes=for_intervention_learning,
+        modeling_task=modeling_task,
     )
-    val_in = build_chronos_inputs(val_df, windows_per_series=5, seed=seed)
+    val_in = build_chronos_inputs(
+        val_df,
+        ctx_len=ctx_len,
+        pred_len=pred_len,
+        freq=freq,
+        windows_per_series=5,
+        seed=seed,
+        modeling_task=modeling_task,
+    )
     test_in, test_truths = build_chronos_inputs(
-        test_df, windows_per_series=5, seed=seed, include_truths=True
+        test_df,
+        ctx_len=ctx_len,
+        pred_len=pred_len,
+        freq=freq,
+        windows_per_series=5,
+        seed=seed,
+        include_truths=True,
+        modeling_task=modeling_task,
     )
 
     split_manifest_path = persist_split_manifest(
@@ -109,26 +157,29 @@ def run_training_pipeline(
     )
 
     pipe = load_chronos2_pipeline("amazon/chronos-2")
-    zs_no_cov = evaluate_pipeline(pipe, strip_covariates(test_in), test_truths)
-    zs_with_cov = evaluate_pipeline(pipe, test_in, test_truths)
+    zs_no_cov = evaluate_pipeline(pipe, strip_covariates(test_in), test_truths, prediction_length=pred_len)
+    zs_with_cov = evaluate_pipeline(pipe, test_in, test_truths, prediction_length=pred_len)
 
     ft_pipe = finetune_chronos2_lora(
         pipe,
         train_in,
         validation_inputs=val_in,
+        prediction_length=pred_len,
         num_steps=num_steps,
         batch_size=batch_size,
         output_dir=str(Path(output_dir) / "ckpt"),
     )
-    lora_eval = evaluate_pipeline(ft_pipe, test_in, test_truths)
-    norm_eval = evaluate_pipeline_normalized(ft_pipe, test_in, test_truths, train_stats)
+    lora_eval = evaluate_pipeline(ft_pipe, test_in, test_truths, prediction_length=pred_len)
+    norm_eval = evaluate_pipeline_normalized(
+        ft_pipe, test_in, test_truths, train_stats, prediction_length=pred_len
+    )
     ablation = run_chronos_ablation_experiments(
         pretrained_pipe=pipe,
         lora_pipe=ft_pipe,
-        test_inputs=test_in,
+        items=test_in,
         truths=test_truths,
         train_stats=train_stats,
-        prediction_length=PRED_LEN,
+        prediction_length=pred_len,
         quantiles=QUANTILES,
         targets=TARGETS,
     )
@@ -142,17 +193,21 @@ def run_training_pipeline(
                 "no_action": {"replicas": 2.0, "cpu_limit": 1.0},
                 "scale_up": {"replicas": 4.0, "cpu_limit": 2.0},
             },
+            prediction_length=pred_len,
         )
 
     training_cfg = {
         "data_dir": data_dir,
         "dataset_purpose": inferred_purpose,
+        "modeling_task": modeling_task,
         "for_intervention_learning": for_intervention_learning,
         "num_steps": num_steps,
         "batch_size": batch_size,
         "max_archives": max_archives,
         "freq": freq,
-        "min_len": min_len,
+        "ctx_len": ctx_len,
+        "pred_len": pred_len,
+        "min_len": effective_min_len,
         "seed": seed,
         "targets": list(TARGETS),
         "actions": list(ACTIONS),
@@ -166,11 +221,25 @@ def run_training_pipeline(
     )
 
     target_stds = {t: float(train_stats[t]["std"]) for t in TARGETS if t in train_stats}
+    beats_persistence = bool(
+        ablation.get("experiment_c_lora_finetuned", {}).get("beats_naive_persistence", False)
+    )
+    forecast_verified = bool(
+        split_audit["passed"]
+        and window_validation["passed"]
+        and int(clean_df["episode_id"].nunique()) >= 10
+        and beats_persistence
+    )
     metrics = {
         "episode_count": int(clean_df["episode_id"].nunique()),
         "row_count": int(len(clean_df)),
         "target_stds": target_stds,
         "dataset_purpose": inferred_purpose,
+        "modeling_task": modeling_task,
+        "freq": freq,
+        "window_durations": compute_window_durations(ctx_len=ctx_len, pred_len=pred_len, freq=freq),
+        "window_configuration": window_validation,
+        "dataset_quality_audit": quality_audit,
         "action_boundary_check": boundary_check,
         "training_only_normalization_verified": True,
         "train_normalization_stats": train_stats,
@@ -181,6 +250,8 @@ def run_training_pipeline(
         "ablation_experiments": ablation,
         "action_sensitivity_passed": sensitivity["sensitive_to_actions"] if sensitivity else None,
         "max_action_diff": sensitivity["max_mean_forecast_diff"] if sensitivity else None,
+        "forecast_verified": forecast_verified,
+        "intervention_verified": False,
     }
     saved_out = save_versioned_model(
         ft_pipe,
@@ -189,16 +260,22 @@ def run_training_pipeline(
         data_hash=data_hash,
         targets=TARGETS,
         actions=ACTIONS,
-        pred_len=PRED_LEN,
-        ctx_len=CTX_LEN,
+        pred_len=pred_len,
+        ctx_len=ctx_len,
+        freq=freq,
         quantiles=QUANTILES,
         dataset_purpose=inferred_purpose,
+        modeling_task=modeling_task,
+        forecast_verified=forecast_verified,
+        intervention_verified=False,
         provenance_hashes=provenance_hashes,
         extra_metadata={
             "dataset_provenance_verified": True,
             "training_eligible": bool(boundary_check["passed"] or not for_intervention_learning),
             "group_split_audit_passed": bool(split_audit["passed"]),
             "split_manifest_path": str(split_manifest_path.as_posix()),
+            "dataset_quality_audit": quality_audit,
+            "window_configuration": window_validation,
         },
     )
     # Record checkpoint hash now that weights are written
@@ -226,6 +303,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--max-archives", type=int, default=5)
     parser.add_argument("--freq", default="60s")
+    parser.add_argument("--ctx-len", type=int, default=CTX_LEN)
+    parser.add_argument("--pred-len", type=int, default=PRED_LEN)
     parser.add_argument("--min-len", type=int, default=64)
     args = parser.parse_args()
 
@@ -238,6 +317,8 @@ def main() -> None:
         batch_size=args.batch_size,
         max_archives=args.max_archives,
         freq=args.freq,
+        ctx_len=args.ctx_len,
+        pred_len=args.pred_len,
         min_len=args.min_len,
     )
     print(json.dumps(result, indent=2))

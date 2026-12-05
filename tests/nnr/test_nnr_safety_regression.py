@@ -362,7 +362,7 @@ def test_degenerate_episodes_return_not_verified() -> None:
 
 def _write_verified_checkpoint(tmp_path: Path) -> Path:
     ckpt_dir = tmp_path / "ckpt"
-    ckpt_dir.mkdir()
+    ckpt_dir.mkdir(exist_ok=True)
     ckpt = ckpt_dir / "utility_mlp.pt"
     torch.save(UtilityMLP().state_dict(), ckpt)
     checksum = hashlib.sha256(ckpt.read_bytes()).hexdigest()
@@ -401,6 +401,12 @@ def _write_verified_checkpoint(tmp_path: Path) -> Path:
     )
     metadata = {
         "architecture_version": ARCHITECTURE_VERSION,
+        "model_config": {
+            "n_in": len(FEATURE_NAMES),
+            "hidden": [64, 32],
+            "dropout": 0.1,
+            "seed": 42,
+        },
         "feature_schema": {
             "version": FEATURE_SCHEMA_VERSION,
             "features": FEATURE_NAMES,
@@ -411,7 +417,7 @@ def _write_verified_checkpoint(tmp_path: Path) -> Path:
         "dataset_provenance": {
             "training_eligible": True,
             "evidence_status": "validated_campaign",
-            "sources": ["synthetic_unit_test"],
+            "sources": ["stage9c_validated_campaign_v2"],
             "data_hash": "dataset-hash",
         },
         "split_manifest_path": str(split),
@@ -429,6 +435,15 @@ def test_verified_checkpoint_fixture_passes(tmp_path: Path) -> None:
     assert result.verified is True
     assert result.eval_verified is True
     assert isinstance(load_verified_nnr_checkpoint(str(ckpt)), UtilityMLP)
+
+
+def test_existing_v1_checkpoint_with_metrics_only_metadata_rejected() -> None:
+    result = verify_nnr_checkpoint("models/causaltwin_nnr_v1/utility_mlp.pt")
+    assert result.verified is False
+    assert result.eval_verified is False
+    assert any("architecture version" in issue or "feature_schema" in issue for issue in result.issues)
+    with pytest.raises(NNRCheckpointError):
+        load_verified_nnr_checkpoint("models/causaltwin_nnr_v1/utility_mlp.pt")
 
 
 def test_missing_checkpoint_has_no_random_fallback(tmp_path: Path) -> None:
@@ -466,6 +481,111 @@ def test_wrong_feature_schema_and_missing_provenance_rejected(tmp_path: Path) ->
     assert any("provenance" in issue for issue in result.issues)
 
 
+def test_wrong_intervention_enum_version_rejected(tmp_path: Path) -> None:
+    ckpt = _write_verified_checkpoint(tmp_path)
+    meta_path = ckpt.parent / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["intervention_enum_version"] = "nnr_intervention_enum_v0_legacy"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    result = verify_nnr_checkpoint(str(ckpt))
+    assert result.verified is False
+    assert any("intervention enum version mismatch" in issue for issue in result.issues)
+
+
+def test_synthetic_production_training_data_rejected(tmp_path: Path) -> None:
+    ckpt = _write_verified_checkpoint(tmp_path)
+    meta_path = ckpt.parent / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["dataset_provenance"]["sources"] = ["synthetic_unit_test"]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    result = verify_nnr_checkpoint(str(ckpt))
+    assert result.verified is False
+    assert any("synthetic" in issue for issue in result.issues)
+
+
+def test_missing_and_failed_split_manifest_rejected(tmp_path: Path) -> None:
+    ckpt = _write_verified_checkpoint(tmp_path)
+    meta_path = ckpt.parent / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    split_path = Path(meta["split_manifest_path"])
+
+    # Failed split audit
+    split_data = json.loads(split_path.read_text(encoding="utf-8"))
+    split_data["passed"] = False
+    split_path.write_text(json.dumps(split_data), encoding="utf-8")
+    res_failed = verify_nnr_checkpoint(str(ckpt))
+    assert res_failed.verified is False
+    assert any("split manifest audit failed" in issue for issue in res_failed.issues)
+
+    # Missing split manifest
+    split_path.unlink()
+    res_missing = verify_nnr_checkpoint(str(ckpt))
+    assert res_missing.verified is False
+    assert any("missing split manifest" in issue for issue in res_missing.issues)
+
+
+def test_missing_stale_and_hash_mismatched_evaluation_report_rejected(tmp_path: Path) -> None:
+    ckpt = _write_verified_checkpoint(tmp_path)
+    meta_path = ckpt.parent / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    report_path = Path(meta["evaluation_report_path"])
+
+    # Stale evaluation report (generated_at < saved_at)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["generated_at"] = "2026-12-04T10:00:00+00:00"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    res_stale = verify_nnr_checkpoint(str(ckpt))
+    assert res_stale.verified is False
+    assert any("stale" in issue for issue in res_stale.issues)
+
+    # Evaluation report checkpoint hash mismatch
+    report["generated_at"] = "2026-12-04T12:00:00+00:00"
+    report["checkpoint_hash_sha256"] = "f" * 64
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    res_hash = verify_nnr_checkpoint(str(ckpt))
+    assert res_hash.verified is False
+    assert any("evaluation report checkpoint hash mismatch" in issue for issue in res_hash.issues)
+
+    # Missing evaluation report
+    report_path.unlink()
+    res_missing = verify_nnr_checkpoint(str(ckpt))
+    assert res_missing.verified is False
+    assert any("missing evaluation report" in issue for issue in res_missing.issues)
+
+
+def test_poor_ranking_performance_rejected(tmp_path: Path) -> None:
+    ckpt = _write_verified_checkpoint(tmp_path)
+    meta_path = ckpt.parent / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    report_path = Path(meta["evaluation_report_path"])
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["metrics"] = {
+        "ndcg_at_1": 0.35,
+        "ndcg_at_3": 0.42,
+        "pairwise_accuracy": 0.48,
+    }
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    result = verify_nnr_checkpoint(str(ckpt))
+    assert result.verified is False
+    assert any("below acceptance threshold" in issue for issue in result.issues)
+
+
+def test_modified_checkpoint_weights_after_saving_rejected(tmp_path: Path) -> None:
+    ckpt = _write_verified_checkpoint(tmp_path)
+    assert verify_nnr_checkpoint(str(ckpt)).verified is True
+
+    # Mutate weights after saving without updating metadata/evaluation hashes
+    tampered = UtilityMLP()
+    with torch.no_grad():
+        for p in tampered.parameters():
+            p.add_(0.1234)
+    torch.save(tampered.state_dict(), ckpt)
+
+    result = verify_nnr_checkpoint(str(ckpt))
+    assert result.verified is False
+    assert any("checkpoint hash mismatch" in issue for issue in result.issues)
+
+
 def test_invalid_checkpoint_hash_and_unverified_report_rejected(tmp_path: Path) -> None:
     ckpt = _write_verified_checkpoint(tmp_path)
     meta_path = ckpt.parent / "metadata.json"
@@ -500,6 +620,23 @@ def test_manual_eval_verified_flag_cannot_override_checks(tmp_path: Path) -> Non
     assert result.eval_verified is False
 
 
+def test_save_nnr_checkpoint_rejects_metrics_only_and_v1_overwrite(tmp_path: Path) -> None:
+    from NNR.train import save_nnr_checkpoint
+
+    model = UtilityMLP()
+    with pytest.raises(NNRCheckpointError, match="metrics-only"):
+        save_nnr_checkpoint(
+            model,
+            str(tmp_path / "causaltwin_nnr_v2" / "utility_mlp.pt"),
+            metrics={"ndcg_at_3": 0.95},
+        )
+    with pytest.raises(NNRCheckpointError, match="causaltwin_nnr_v1"):
+        save_nnr_checkpoint(
+            model,
+            str(tmp_path / "causaltwin_nnr_v1" / "utility_mlp.pt"),
+        )
+
+
 # --------------------------------------------------------------------------
 # Data integrity
 # --------------------------------------------------------------------------
@@ -509,6 +646,7 @@ def _records(n: int):
         {
             "episode_id": f"e{i}",
             "scenario_family": f"family_{i}",
+            "pair_id": f"p{i}",
             "window": i,
         }
         for i in range(n)
@@ -524,6 +662,27 @@ def test_group_aware_split_keeps_episodes_together() -> None:
     require_sufficient_groups(manifest)
 
 
+def test_treatment_control_pair_split_across_partitions_rejected() -> None:
+    # Two arms sharing pair_id="shared_pair_0" but different episode_ids
+    records = [
+        {"episode_id": f"ep_{i}", "pair_id": "shared_pair_0" if i in (0, 5) else f"pair_{i}", "scenario_family": f"fam_{i}"}
+        for i in range(10)
+    ]
+    manifest = group_aware_split(records, seed=1)
+    assert manifest.passed is False
+    assert any("treatment/control pair_id" in issue for issue in manifest.issues)
+
+
+def test_scenario_family_leakage_across_partitions_rejected() -> None:
+    records = [
+        {"episode_id": f"ep_{i}", "pair_id": f"pair_{i}", "scenario_family": "shared_family"}
+        for i in range(8)
+    ]
+    manifest = group_aware_split(records, seed=1)
+    assert manifest.passed is False
+    assert any("scenario_family" in issue for issue in manifest.issues)
+
+
 def test_episode_leakage_detection() -> None:
     manifest = group_aware_split(_records(12), seed=2)
     splits = {k: list(v) for k, v in manifest.splits.items()}
@@ -535,6 +694,7 @@ def test_episode_leakage_detection() -> None:
         splits={k: tuple(v) for k, v in splits.items()},
         dataset_hash=manifest.dataset_hash,
         passed=True,
+        n_independent_groups=12,
     )
     assert any("both" in issue for issue in detect_episode_leakage(bad, _records(12)))
 
@@ -576,6 +736,103 @@ def test_training_eligibility_blocks_exploratory_pilots() -> None:
     assert any("stage9c_pilot_v1" in name for name, _ in report.ineligible_sources)
     with pytest.raises(NNRTrainingBlocked):
         train_ranker(UtilityMLP(), [])
+
+
+def test_pair_level_dataset_eligibility_and_hash_verification(tmp_path: Path) -> None:
+    from NNR.data_eligibility import (
+        REQUIRED_INTERVENTION_CATEGORIES,
+        validate_intervention_records_for_nnr,
+    )
+
+    records = []
+    # 3 valid pairs for 4 categories, but only 1 pair for combined_cpu_replica
+    for cat_idx, cat in enumerate(REQUIRED_INTERVENTION_CATEGORIES):
+        count = 1 if cat == "combined_cpu_replica" else 3
+        for p_idx in range(count):
+            pid = f"pair_{cat}_{p_idx}"
+            t_rec, c_rec, _ = _pair(
+                pair_id=pid,
+                intervention=cat,
+                effect_scope="combined_intervention" if cat == "combined_cpu_replica" else "single_intervention",
+            )
+            t_rec["experiment_id"] = f"exp_t_{cat}_{p_idx}"
+            t_rec["episode_id"] = t_rec["experiment_id"]
+            c_rec["experiment_id"] = f"exp_c_{cat}_{p_idx}"
+            c_rec["episode_id"] = c_rec["experiment_id"]
+            c_rec["intervention"] = "no_action_control"
+            c_rec["effect_scope"] = "single_intervention"
+            records.extend([t_rec, c_rec])
+
+    pair_report = validate_intervention_records_for_nnr(records, min_pairs_per_category=3)
+    assert pair_report.valid_independent_pairs == 13
+    assert pair_report.category_eligibility["replica_scaling"]["eligibility"] == "Pass"
+    assert pair_report.category_eligibility["combined_cpu_replica"]["eligibility"] == "blocked"
+    assert pair_report.passed is False
+
+    # Write records + manifest with mismatched SHA-256 hash -> must be rejected
+    ds_dir = tmp_path / "campaign_v2" / "processed"
+    ds_dir.mkdir(parents=True)
+    outcomes_file = ds_dir / "intervention_outcomes.json"
+    outcomes_file.write_text(json.dumps(records), encoding="utf-8")
+    (ds_dir / "experiment_manifest.json").write_text(
+        json.dumps(
+            {
+                "training_eligible": True,
+                "evidence_status": "validated_campaign",
+                "paired_effects_count": 13,
+                "file_hashes_sha256": {"intervention_outcomes.json": "0" * 64},
+            }
+        ),
+        encoding="utf-8",
+    )
+    elig_bad_hash = inspect_intervention_datasets(tmp_path, min_episodes_per_category=3)
+    assert elig_bad_hash.training_allowed is False
+    assert any("SHA-256 mismatch" in r for r in elig_bad_hash.reasons)
+
+
+def test_control_adjusted_utility_and_feature_leakage_safeguards() -> None:
+    from NNR.data_builder import (
+        build_measured_ranking_groups,
+        compute_control_adjusted_utility,
+        extract_recommendation_time_features_from_record,
+    )
+
+    t, c, _ = _pair()
+    t["experiment_id"] = "exp_treat_1"
+    c["experiment_id"] = "exp_ctrl_1"
+    res = compute_control_adjusted_utility(t, c)
+    assert res.available is True
+    assert res.utility_score is not None
+    assert res.control_adjusted_improvements["p50_ms"] == pytest.approx(45.0)
+
+    # Missing measurement must not become zero
+    t_missing = dict(t)
+    t_missing.pop("post_p90_ms")
+    res_missing = compute_control_adjusted_utility(t_missing, c)
+    assert res_missing.available is False
+    assert res_missing.utility_score is None
+
+    # Infeasible intervention must never receive a positive utility label
+    t_infeasible = dict(t, configuration_feasible=False)
+    res_infeasible = compute_control_adjusted_utility(t_infeasible, c)
+    assert res_infeasible.available is False
+    assert res_infeasible.utility_score is None
+
+    # Forecast-generated outcome must be rejected
+    t_forecast = dict(t, is_forecast_outcome=True)
+    res_forecast = compute_control_adjusted_utility(t_forecast, c)
+    assert res_forecast.available is False
+    assert res_forecast.utility_score is None
+
+    # Post-intervention feature leakage must be rejected
+    t_leaked = dict(t, uses_post_intervention_outcomes=True)
+    with pytest.raises(ValueError, match="leakage"):
+        extract_recommendation_time_features_from_record(t_leaked)
+
+    # Synthetic record rejected in production group building
+    t_syn = dict(t, is_synthetic=True)
+    with pytest.raises(NNRTrainingBlocked, match="synthetic"):
+        build_measured_ranking_groups([t_syn, c], allow_synthetic=False)
 
 
 # --------------------------------------------------------------------------
@@ -670,3 +927,4 @@ def test_human_approval_required_and_no_auto_execution() -> None:
         assert_no_automatic_execution(
             {**rec, "auto_execute": True}
         )
+

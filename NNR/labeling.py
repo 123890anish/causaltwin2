@@ -236,6 +236,13 @@ def validate_pair(
             )
         if rec.get("is_observational") is True:
             issues.append(f"{name} record is observational, not an intervention outcome")
+        if rec.get("is_synthetic") is True or "synthetic" in str(rec.get("source_type") or "").lower():
+            issues.append(f"{name} record is synthetic")
+        if (
+            rec.get("is_forecast_outcome") is True
+            or str(rec.get("outcome_source") or "").strip().lower() in ("forecast", "predicted", "simulated")
+        ):
+            issues.append(f"{name} outcome is forecast-generated, not an observed outcome")
 
     t_start = _parse_ts(t.get("start_timestamp"))
     t_iv_ts = _parse_ts(t.get("intervention_timestamp"))

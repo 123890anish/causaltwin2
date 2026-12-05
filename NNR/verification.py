@@ -19,6 +19,7 @@ from chronous.evaluate import verify_chronos_model_artifact
 from NNR.checkpoint import (
     DEFAULT_NNR_CHECKPOINT,
     CheckpointVerification,
+    resolve_production_nnr_checkpoint,
     verify_nnr_checkpoint,
 )
 
@@ -184,7 +185,7 @@ def resolve_server_verification(
     chronos_verifier: Callable[[], dict[str, Any]] | None = None,
     nnr_verifier: Callable[..., CheckpointVerification] | None = None,
     forecast_metadata_path: str | Path = DEFAULT_FORECAST_METADATA,
-    nnr_checkpoint_path: str | Path = DEFAULT_NNR_CHECKPOINT,
+    nnr_checkpoint_path: str | Path | None = None,
     enforce_artifact_identity: bool = True,
 ) -> ServerVerification:
     """Compute the single authoritative verification result for a request.
@@ -194,8 +195,9 @@ def resolve_server_verification(
     and never receive request data.
     """
 
+    target_nnr_ckpt = str(nnr_checkpoint_path) if nnr_checkpoint_path is not None else resolve_production_nnr_checkpoint()
     chronos = (chronos_verifier or verify_chronos_model_artifact)()
-    nnr = (nnr_verifier or verify_nnr_checkpoint)(str(nnr_checkpoint_path))
+    nnr = (nnr_verifier or verify_nnr_checkpoint)(target_nnr_ckpt)
     issues: list[str] = []
     evidence: dict[str, Any] = {
         "forecast_status": chronos.get("status"),
@@ -225,3 +227,80 @@ def resolve_server_verification(
         issues=tuple(issues),
         evidence=evidence,
     )
+
+
+def verify_cross_layer_model_readiness(
+    *,
+    cloudlstm_checkpoint_dir: str | Path = "models/causaltwin_cloudlstm_v2",
+    chronos_metadata_path: str | Path = DEFAULT_FORECAST_METADATA,
+    nnr_checkpoint_path: str | Path | None = None,
+    residual_checkpoint_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify across all 5 priority components that only validated model outputs can reach
+    the recommendation and explanation layers.
+    """
+    from causaltwin.cloudlstm.evaluate import verify_cloudlstm_checkpoint
+    from causaltwin.cloudlstm.train import validate_cloudlstm_checkpoint_compatibility
+    from chronous.counterfactual_effect import audit_counterfactual_mechanistic_and_evidence_readiness
+
+    lstm_dir = Path(cloudlstm_checkpoint_dir)
+    lstm_eval_rep = None
+    if (lstm_dir / "eval_report.json").exists():
+        try:
+            raw_eval = json.loads((lstm_dir / "eval_report.json").read_text(encoding="utf-8"))
+            lstm_eval_rep = raw_eval.get("eval", raw_eval)
+        except Exception:  # noqa: BLE001
+            lstm_eval_rep = None
+    cloudlstm_gate = verify_cloudlstm_checkpoint(lstm_dir, eval_report=lstm_eval_rep)
+
+    external_tesla_check = validate_cloudlstm_checkpoint_compatibility(
+        "anish0809/project/DataSynthis_ML_JobTask",
+        config_payload={"input_dim": 10, "seq_length": 60, "output_dim": 1, "features": ["Close", "Volume"]},
+    )
+
+    chronos_gate = verify_chronos_model_artifact(str(chronos_metadata_path))
+    counterfactual_gate = audit_counterfactual_mechanistic_and_evidence_readiness(
+        residual_checkpoint_dir=residual_checkpoint_dir,
+    )
+    target_nnr_ckpt = str(nnr_checkpoint_path) if nnr_checkpoint_path is not None else resolve_production_nnr_checkpoint()
+    nnr_gate = verify_nnr_checkpoint(target_nnr_ckpt)
+
+    forecast_ready = bool(
+        cloudlstm_gate.get("eval_verified", False)
+        or (chronos_gate.get("forecast_verified", False) and chronos_gate.get("intervention_verified", False))
+    )
+    counterfactual_ready = bool(counterfactual_gate.get("approved_for_recommendation", False))
+    nnr_ready = bool(nnr_gate.verified)
+    external_lstm_blocked = not external_tesla_check["compatible"]
+
+    recommendation_unlocked = bool(forecast_ready and counterfactual_ready and nnr_ready and external_lstm_blocked)
+    return {
+        "priority_1_cloudlstm": {
+            "eval_verified": bool(cloudlstm_gate.get("eval_verified", False)),
+            "issues": list(cloudlstm_gate.get("issues", [])),
+        },
+        "priority_2_chronos2": {
+            "forecast_verified": bool(chronos_gate.get("forecast_verified", False)),
+            "intervention_verified": bool(chronos_gate.get("intervention_verified", False)),
+            "issues": list(chronos_gate.get("issues", [])),
+        },
+        "priority_3_counterfactual": {
+            "mechanistic_assumptions_verified": counterfactual_gate["mechanistic_assumptions_verified"],
+            "residual_active": counterfactual_gate["residual_active"],
+            "active_fallback": counterfactual_gate["active_fallback"],
+            "approved_for_recommendation": counterfactual_ready,
+        },
+        "priority_4_nnr": {
+            "eval_verified": nnr_ready,
+            "status": nnr_gate.status,
+            "issues": list(nnr_gate.issues),
+        },
+        "priority_5_external_lstm_checkpoint": {
+            "compatible": external_tesla_check["compatible"],
+            "blocked_from_use": external_lstm_blocked,
+            "issues": external_tesla_check["issues"],
+        },
+        "recommendation_layer_unlocked": recommendation_unlocked,
+        "explanation_layer_fully_verified": recommendation_unlocked,
+    }
+

@@ -1,6 +1,9 @@
 """Constrained optimization layer for CausalTwin interventions."""
 
-from optimization.adapter import to_candidate_action
+try:
+    from optimization.adapter import to_candidate_action
+except ImportError:  # pragma: no cover - stdlib fallback when numpy is absent
+    to_candidate_action = None  # type: ignore[assignment]
 from optimization.config import load_limits
 from optimization.constraints import CHECKS_RUN, check_constraints
 from optimization.optimizer import optimize_interventions

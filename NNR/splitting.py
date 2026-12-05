@@ -1,8 +1,9 @@
 """Episode-aware, leakage-free splitting for NNR.
 
-Splits are grouped by independent fault-injection episode / experiment ID and
-persisted as deterministic manifests.  There is deliberately no sliding-window
-random-split fallback: related windows must never cross a split boundary.
+Splits are grouped by independent fault-injection episode / matched-pair /
+ranking-group ID and persisted as deterministic manifests.  There is deliberately
+no sliding-window random-split fallback: related windows and treatment/control
+arms of a matched pair must never cross a split boundary.
 """
 
 from __future__ import annotations
@@ -33,10 +34,11 @@ class SplitManifest:
     passed: bool
     issues: tuple[str, ...] = ()
     scenario_family_overlap: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    pair_split_overlap: dict[str, tuple[str, ...]] = field(default_factory=dict)
     n_independent_groups: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "group_column": self.group_column,
             "seed": self.seed,
             "splits": {k: list(v) for k, v in self.splits.items()},
@@ -48,6 +50,11 @@ class SplitManifest:
             },
             "n_independent_groups": self.n_independent_groups,
         }
+        if self.pair_split_overlap:
+            out["pair_split_overlap"] = {
+                k: list(v) for k, v in self.pair_split_overlap.items()
+            }
+        return out
 
     def write(self, path: str | Path) -> Path:
         target = Path(path)
@@ -75,14 +82,16 @@ def group_aware_split(
     *,
     group_column: str = "episode_id",
     family_column: str | None = "scenario_family",
+    pair_column: str | None = "pair_id",
     fractions: Mapping[str, float] | None = None,
     seed: int = 9001,
 ) -> SplitManifest:
-    """Split records by independent episode/pair ID.
+    """Split records by independent episode/pair/ranking-group ID.
 
-    All windows (treatment + control) from one episode are kept together.
+    All windows (treatment + control) from one episode/pair are kept together.
     Duplicated episode IDs are rejected rather than deduplicated.  Scenario
-    family overlap across splits is detected and reported.
+    family overlap across splits and treatment/control pair separation across
+    splits are detected and rejected.
     """
 
     fractions = dict(fractions or {"train": 0.6, "validation": 0.2, "test": 0.2})
@@ -93,6 +102,7 @@ def group_aware_split(
 
     episode_to_rows: dict[str, list[Mapping[str, Any]]] = {}
     episode_family: dict[str, str] = {}
+    episode_pairs: dict[str, set[str]] = {}
     issues: list[str] = []
     for rec in records:
         try:
@@ -112,8 +122,12 @@ def group_aware_split(
             episode_to_rows[ep].append(rec)
         else:
             episode_to_rows[ep] = [rec]
-            if family_column and family_column in rec:
+            if family_column and family_column in rec and rec[family_column] is not None:
                 episode_family[ep] = str(rec[family_column])
+        if pair_column and pair_column in rec and rec[pair_column] is not None:
+            pid = str(rec[pair_column]).strip()
+            if pid:
+                episode_pairs.setdefault(ep, set()).add(pid)
 
     n_groups = len(episode_to_rows)
     if n_groups < 3:
@@ -130,7 +144,7 @@ def group_aware_split(
 
     groups = sorted(episode_to_rows)
     rng = np.random.default_rng(seed)
-    # Shuffle whole episodes, then allocate by cumulative fraction. related
+    # Shuffle whole episodes, then allocate by cumulative fraction. Related
     # windows never cross the boundary because the group is atomic.
     shuffled = list(rng.permutation(groups))
     splits: dict[str, tuple[str, ...]] = {k: () for k in fractions}
@@ -145,8 +159,9 @@ def group_aware_split(
         splits[name] = tuple(shuffled[cursor : cursor + count])
         cursor += count
 
-    # Leakage audit: episodes must be disjoint and scenario families must not
-    # span more than one split.
+    # Leakage audit: episodes must be disjoint, scenario families must not
+    # span more than one split, and treatment/control arms sharing a pair_id
+    # must never be separated across partitions.
     for a_idx, a_name in enumerate(names):
         for b_name in names[a_idx + 1 :]:
             overlap = set(splits[a_name]) & set(splits[b_name])
@@ -168,6 +183,20 @@ def group_aware_split(
                     f"scenario_family {family!r} spans splits {sorted(names_set)}"
                 )
 
+    pair_overlap: dict[str, tuple[str, ...]] = {}
+    if pair_column and episode_pairs:
+        pair_to_splits: dict[str, set[str]] = {}
+        for name, eps in splits.items():
+            for ep in eps:
+                for pid in episode_pairs.get(ep, ()):
+                    pair_to_splits.setdefault(pid, set()).add(name)
+        for pid, split_set in sorted(pair_to_splits.items()):
+            if len(split_set) > 1:
+                pair_overlap[pid] = tuple(sorted(split_set))
+                issues.append(
+                    f"treatment/control pair_id {pid!r} split across partitions {sorted(split_set)}"
+                )
+
     passed = not issues
     return SplitManifest(
         group_column=group_column,
@@ -177,6 +206,7 @@ def group_aware_split(
         passed=passed,
         issues=tuple(issues),
         scenario_family_overlap=family_overlap,
+        pair_split_overlap=pair_overlap,
         n_independent_groups=n_groups,
     )
 
@@ -185,7 +215,7 @@ def detect_episode_leakage(
     manifest: SplitManifest,
     records: Sequence[Mapping[str, Any]],
 ) -> list[str]:
-    """Verify that every record's episode appears in at most one split."""
+    """Verify that every record's episode, pair_id, and scenario_family appear in at most one split."""
 
     placement: dict[str, str] = {}
     violations: list[str] = []
@@ -196,6 +226,9 @@ def detect_episode_leakage(
                     f"episode {ep} appears in both {placement[ep]} and {split_name}"
                 )
             placement[ep] = split_name
+
+    pair_placement: dict[str, str] = {}
+    family_placement: dict[str, str] = {}
     for rec in records:
         try:
             ep = _episode_id(rec, manifest.group_column)
@@ -204,6 +237,22 @@ def detect_episode_leakage(
             continue
         if ep not in placement:
             violations.append(f"episode {ep} from records is absent from split manifest")
+            continue
+        split_name = placement[ep]
+        pid = str(rec.get("pair_id") or "").strip()
+        if pid:
+            if pid in pair_placement and pair_placement[pid] != split_name:
+                violations.append(
+                    f"treatment/control pair_id {pid} split across {pair_placement[pid]} and {split_name}"
+                )
+            pair_placement[pid] = split_name
+        fam = str(rec.get("scenario_family") or "").strip()
+        if fam:
+            if fam in family_placement and family_placement[fam] != split_name:
+                violations.append(
+                    f"scenario_family {fam} leaks across {family_placement[fam]} and {split_name}"
+                )
+            family_placement[fam] = split_name
     return violations
 
 
@@ -225,7 +274,7 @@ def fit_training_only_normalizer(train_features: np.ndarray) -> tuple[np.ndarray
     return mu, sd
 
 
-def require_sufficient_groups(manifest: SplitManifest) -> None:
+def require_sufficient_groups(manifest: SplitManifest | Mapping[str, Any]) -> None:
     """Reject training when group counts cannot support the intended split.
 
     No arbitrary minimum sample-size rule is imposed: the requirement is
@@ -233,11 +282,28 @@ def require_sufficient_groups(manifest: SplitManifest) -> None:
     claim must be justified statistically with measured evidence.
     """
 
-    if not manifest.passed:
+    if isinstance(manifest, SplitManifest):
+        passed = manifest.passed
+        issues = manifest.issues
+        splits = manifest.splits
+        n_groups = manifest.n_independent_groups
+    elif isinstance(manifest, Mapping):
+        passed = manifest.get("passed") is True
+        issues = tuple(manifest.get("issues") or ())
+        splits = manifest.get("splits") or {}
+        n_groups = int(manifest.get("n_independent_groups", 0))
+    else:
+        raise DataLeakageError("invalid split manifest type")
+
+    if not passed:
         raise DataLeakageError(
-            "group-aware split failed: " + "; ".join(manifest.issues)
+            "group-aware split failed: " + ("; ".join(issues) or "passed=False")
         )
-    for name, eps in manifest.splits.items():
+    if n_groups < 3:
+        raise DataLeakageError(
+            f"{INSUFFICIENT_GROUPS_STATUS}: split manifest has only {n_groups} independent groups (< 3)"
+        )
+    for name, eps in splits.items():
         if not eps:
             raise DataLeakageError(
                 f"insufficient independent episodes for {name} split; "

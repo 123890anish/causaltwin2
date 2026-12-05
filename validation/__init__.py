@@ -7,7 +7,11 @@ from validation.docker_runner import (
     run_k8s_staging_experiment,
 )
 from validation.experiments import evaluate_controlled_experiment
-from validation.feedback import apply_validation_feedback
+
+try:
+    from validation.feedback import apply_validation_feedback
+except ImportError:  # pragma: no cover
+    apply_validation_feedback = None  # type: ignore[assignment]
 
 __all__ = [
     "DockerFaultSpec",

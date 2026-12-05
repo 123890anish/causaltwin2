@@ -5,6 +5,7 @@ from chat.views import (
     ChatQueryStubView,
     ChatSessionDetailView,
     ChatSessionListCreateView,
+    TestCaseEvaluateView,
 )
 
 urlpatterns = [
@@ -12,4 +13,5 @@ urlpatterns = [
     path("sessions/", ChatSessionListCreateView.as_view(), name="chat-sessions"),
     path("sessions/<int:session_id>/", ChatSessionDetailView.as_view(), name="chat-session-detail"),
     path("query/", ChatQueryStubView.as_view(), name="chat-query-stub"),
+    path("evaluate/", TestCaseEvaluateView.as_view(), name="chat-evaluate-test-case"),
 ]

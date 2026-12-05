@@ -2,12 +2,19 @@
 
 from embeddging.bm25 import BM25Retriever
 from embeddging.chunker import DocumentChunk, chunk_documents, chunk_text
-from embeddging.embeddings import BGEEmbedder
-from embeddging.hybrid_search import (
-    HybridSearchEngine,
-    RankedChunk,
-    reciprocal_rank_fusion,
-)
+
+try:
+    from embeddging.embeddings import BGEEmbedder
+    from embeddging.hybrid_search import (
+        HybridSearchEngine,
+        RankedChunk,
+        reciprocal_rank_fusion,
+    )
+except ImportError:  # pragma: no cover
+    BGEEmbedder = None  # type: ignore[assignment,misc]
+    HybridSearchEngine = None  # type: ignore[assignment,misc]
+    RankedChunk = None  # type: ignore[assignment,misc]
+    reciprocal_rank_fusion = None  # type: ignore[assignment]
 
 __all__ = [
     "BGEEmbedder",

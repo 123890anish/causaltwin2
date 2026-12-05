@@ -10,17 +10,19 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import torch
 
 from NNR.enums import INTERVENTION_ENUM_VERSION
 from NNR.model import ARCHITECTURE_VERSION, UtilityMLP
+from NNR.ranking import RANKING_ACCEPTANCE_THRESHOLDS
 from NNR.schema import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
 
 DEFAULT_NNR_CHECKPOINT = "models/causaltwin_nnr_v1/utility_mlp.pt"
+CANDIDATE_V2_NNR_CHECKPOINT = "models/causaltwin_nnr_v2/utility_mlp.pt"
 
 
 class NNRCheckpointError(RuntimeError):
@@ -65,6 +67,21 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _resolve_artifact_path(ckpt_dir: Path, raw_path: Any) -> Path:
+    """Resolve an artifact path relative to ``ckpt_dir`` first, then as given."""
+
+    text = str(raw_path or "").strip()
+    if not text:
+        return ckpt_dir / "__missing__"
+    candidate = Path(text)
+    if candidate.is_absolute():
+        return candidate
+    in_ckpt_dir = ckpt_dir / candidate
+    if in_ckpt_dir.exists():
+        return in_ckpt_dir
+    return candidate
+
+
 def _read_json(path: Path, issues: list[str], label: str) -> dict[str, Any]:
     if not path.exists():
         issues.append(f"missing {label}: {path}")
@@ -80,10 +97,26 @@ def _read_json(path: Path, issues: list[str], label: str) -> dict[str, Any]:
     return data
 
 
+def _is_synthetic_provenance(provenance: Mapping[str, Any]) -> bool:
+    if provenance.get("is_synthetic") is True or provenance.get("synthetic") is True:
+        return True
+    ev = str(provenance.get("evidence_status") or "").strip().lower()
+    if "synthetic" in ev or "mock" in ev or "simulated" in ev:
+        return True
+    sources = provenance.get("sources")
+    if isinstance(sources, (list, tuple)):
+        for src in sources:
+            s_low = str(src or "").strip().lower()
+            if "synthetic" in s_low or "mock" in s_low or "simulated" in s_low:
+                return True
+    return False
+
+
 def verify_nnr_checkpoint(
     path: str | None = None,
     *,
     model_factory: Any = UtilityMLP,
+    allow_test_fixtures: bool = False,
 ) -> CheckpointVerification:
     """Verify checkpoint existence, integrity, schema, provenance and eval.
 
@@ -159,13 +192,27 @@ def verify_nnr_checkpoint(
             issues.append(f"strict state-dict load failed: {exc}")
 
     metadata = _read_json(ckpt_path.parent / "metadata.json", issues, "metadata")
+    resolved_eval_report: dict[str, Any] = {}
     if metadata:
-        # 5. Architecture version.
+        # 5. Architecture version and model_config check.
         if metadata.get("architecture_version") != ARCHITECTURE_VERSION:
             issues.append(
                 f"architecture version mismatch: "
                 f"{metadata.get('architecture_version')!r} != {ARCHITECTURE_VERSION!r}"
             )
+        model_cfg = metadata.get("model_config")
+        if model_cfg is not None:
+            if not isinstance(model_cfg, Mapping):
+                issues.append("model_config in metadata must be a mapping")
+            else:
+                if model_cfg.get("n_in") != len(FEATURE_NAMES):
+                    issues.append(
+                        f"model_config n_in mismatch: {model_cfg.get('n_in')!r} != {len(FEATURE_NAMES)}"
+                    )
+                hidden_cfg = model_cfg.get("hidden")
+                if hidden_cfg is not None and list(hidden_cfg) != [64, 32]:
+                    issues.append(f"model_config hidden mismatch: {hidden_cfg!r} != [64, 32]")
+
         # 6. Feature schema.
         schema = metadata.get("feature_schema")
         if not isinstance(schema, dict):
@@ -194,15 +241,29 @@ def verify_nnr_checkpoint(
                 issues.append("checkpoint provenance is not training_eligible")
             if provenance.get("evidence_status") == "exploratory_pilot":
                 issues.append("checkpoint provenance is exploratory_pilot")
+            if not allow_test_fixtures and _is_synthetic_provenance(provenance):
+                issues.append(
+                    "synthetic dataset provenance cannot qualify as production training evidence"
+                )
             if not provenance.get("sources"):
                 issues.append("missing dataset provenance sources")
             if not provenance.get("data_hash"):
                 issues.append("missing provenance data_hash")
+            if "valid_independent_pairs" in provenance and int(provenance.get("valid_independent_pairs") or 0) < 3:
+                issues.append("provenance has fewer than 3 valid_independent_pairs")
+            cat_counts = provenance.get("category_pair_counts")
+            min_per_cat = int(provenance.get("min_pairs_per_category") or 0)
+            if isinstance(cat_counts, Mapping) and min_per_cat > 0:
+                under = {k: v for k, v in cat_counts.items() if int(v or 0) < min_per_cat}
+                if under:
+                    issues.append(f"provenance has under-covered intervention categories: {under}")
+
         split_path = metadata.get("split_manifest_path")
         if not split_path:
             issues.append("missing split_manifest_path")
         else:
-            sm = _read_json(Path(split_path), issues, "split manifest")
+            resolved_split_path = _resolve_artifact_path(ckpt_path.parent, split_path)
+            sm = _read_json(resolved_split_path, issues, "split manifest")
             if sm:
                 if sm.get("passed") is not True:
                     issues.append("split manifest audit failed")
@@ -212,6 +273,11 @@ def verify_nnr_checkpoint(
                     issues.append("insufficient independent episodes in split manifest")
                 if sm.get("dataset_hash") and provenance and sm.get("dataset_hash") != provenance.get("data_hash"):
                     issues.append("split manifest dataset_hash mismatch")
+                if sm.get("scenario_family_overlap"):
+                    issues.append("split manifest contains scenario_family leakage across splits")
+                if sm.get("pair_split_overlap"):
+                    issues.append("split manifest contains treatment/control pair leakage across splits")
+
         # 10. Checkpoint hash.
         recorded = metadata.get("checkpoint_hash_sha256")
         if not recorded:
@@ -226,8 +292,10 @@ def verify_nnr_checkpoint(
         if not eval_path:
             issues.append("missing evaluation_report_path")
         else:
-            report = _read_json(Path(eval_path), issues, "evaluation report")
+            resolved_eval_path = _resolve_artifact_path(ckpt_path.parent, eval_path)
+            report = _read_json(resolved_eval_path, issues, "evaluation report")
             if report:
+                resolved_eval_report = report
                 _check_eval_report(report, checksum, issues, metadata, provenance)
 
         # 12. Standalone feature_schema.json / dataset_provenance.json consistency when present.
@@ -259,9 +327,7 @@ def verify_nnr_checkpoint(
         checkpoint_path=str(ckpt_path),
         checkpoint_hash=checksum,
         metadata=metadata,
-        eval_report=_read_json(
-            Path(metadata.get("evaluation_report_path", "")), [], "evaluation report"
-        ) if metadata.get("evaluation_report_path") else {},
+        eval_report=resolved_eval_report,
         state_dict=state,
     )
 
@@ -273,7 +339,7 @@ def _check_eval_report(
     metadata: dict[str, Any] | None = None,
     provenance: dict[str, Any] | None = None,
 ) -> None:
-    """Check that an evaluation report is complete, provenant and fresh."""
+    """Check that an evaluation report is complete, provenant, fresh, and meets quality thresholds."""
 
     report_hash = report.get("checkpoint_hash_sha256")
     if not report_hash:
@@ -291,6 +357,12 @@ def _check_eval_report(
     elif generated_at < saved_at:
         issues.append("evaluation report is stale (generated before checkpoint save)")
 
+    thresholds = dict(RANKING_ACCEPTANCE_THRESHOLDS)
+    if isinstance(report.get("acceptance_thresholds"), Mapping):
+        thresholds.update(
+            {k: float(v) for k, v in report["acceptance_thresholds"].items() if isinstance(v, (int, float))}
+        )
+
     metrics = report.get("metrics")
     if not isinstance(metrics, dict) or not metrics:
         issues.append("missing evaluation metrics")
@@ -302,6 +374,28 @@ def _check_eval_report(
                 continue
             if value != value or value in (float("inf"), float("-inf")):
                 issues.append(f"non-finite metric in evaluation report: {key}")
+                continue
+            min_threshold = float(thresholds.get(key, 0.0))
+            if float(value) < min_threshold:
+                issues.append(
+                    f"evaluation metric {key}={float(value):.4f} below acceptance threshold {min_threshold:.4f}"
+                )
+        inv_rate = metrics.get("invalid_action_rate")
+        if isinstance(inv_rate, (int, float)) and float(inv_rate) > float(thresholds.get("invalid_action_rate_max", 0.0)):
+            issues.append(
+                f"evaluation metric invalid_action_rate={float(inv_rate):.4f} exceeds allowed maximum"
+            )
+        cov = metrics.get("action_coverage")
+        if isinstance(cov, (int, float)) and float(cov) < float(thresholds.get("action_coverage_min", 1.0)):
+            issues.append(
+                f"evaluation metric action_coverage={float(cov):.4f} below required minimum"
+            )
+
+    baseline_cmp = report.get("rule_based_baseline_comparison")
+    if isinstance(baseline_cmp, Mapping) and baseline_cmp.get("evaluated") is True:
+        if baseline_cmp.get("beats_rule_baseline") is False:
+            issues.append("evaluation report indicates model failed to beat rule-based baseline")
+
     if report.get("status") not in ("VERIFIED", "NOT_VERIFIED"):
         issues.append("evaluation report status missing/invalid")
     if report.get("status") == "NOT_VERIFIED" or metrics is None:
@@ -319,22 +413,24 @@ def save_verified_nnr_artifact_bundle(
     dataset_provenance: dict[str, Any],
     split_manifest: dict[str, Any],
     evaluation_report: dict[str, Any],
+    model_config: dict[str, Any] | None = None,
     checkpoint_filename: str = "utility_mlp.pt",
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Save a complete, versioned 6-file NNR artifact bundle and verify it.
+    """Save a complete, versioned 6-file NNR artifact bundle in strict verification order.
 
-    Writes:
-      1. ``<checkpoint_filename>`` (default ``utility_mlp.pt``, or ``model.pt``)
-      2. ``metadata.json``
-      3. ``feature_schema.json``
-      4. ``split_manifest.json``
-      5. ``dataset_provenance.json``
-      6. ``evaluation_report.json``
+    Artifact generation order enforced (Step 9):
+      1. Save ``utility_mlp.pt``
+      2. Compute ``checkpoint_hash_sha256``
+      3. Write ``split_manifest.json`` (and standalone schema/provenance files)
+      4. Record ``saved_at``, then set ``evaluation_report.json`` ``generated_at >= saved_at``
+         and write ``evaluation_report.json``
+      5. Write ``metadata.json`` referencing the exact hashes, timestamps, and paths
+      6. Run ``verify_nnr_checkpoint(...)`` immediately after saving
 
     Refuses to overwrite existing checkpoints, refuses to write into the
-    preserved ``models/causaltwin_nnr_v1`` directory, and refuses ineligible or
-    unverified evidence.
+    preserved ``models/causaltwin_nnr_v1`` directory, and refuses ineligible,
+    synthetic, or unverified evidence.
     """
 
     out_dir = Path(output_dir)
@@ -351,6 +447,10 @@ def save_verified_nnr_artifact_bundle(
     if dataset_provenance.get("evidence_status") == "exploratory_pilot":
         raise NNRCheckpointError(
             "refusing to save NNR artifact bundle: exploratory_pilot evidence is not eligible"
+        )
+    if _is_synthetic_provenance(dataset_provenance):
+        raise NNRCheckpointError(
+            "refusing to save NNR artifact bundle: synthetic dataset provenance is not eligible"
         )
     data_hash = str(dataset_provenance.get("data_hash") or "").strip()
     if not data_hash or not dataset_provenance.get("sources"):
@@ -372,26 +472,31 @@ def save_verified_nnr_artifact_bundle(
         raise NNRCheckpointError(f"refusing to overwrite existing checkpoint: {ckpt_path}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Step 1: Save utility_mlp.pt
     torch.save(model.state_dict(), ckpt_path)
+
+    # Step 2: Compute checkpoint_hash_sha256
     ckpt_hash = _sha256(ckpt_path)
 
-    saved_at = datetime.now(timezone.utc).isoformat()
+    saved_dt = datetime.now(timezone.utc)
+    saved_at = saved_dt.isoformat()
     feature_schema = {
         "version": FEATURE_SCHEMA_VERSION,
         "features": list(FEATURE_NAMES),
         "n_in": len(FEATURE_NAMES),
     }
 
-    split_payload = dict(split_manifest)
-    split_payload.setdefault("dataset_hash", data_hash)
-
-    eval_payload = dict(evaluation_report)
-    eval_payload["checkpoint_hash_sha256"] = ckpt_hash
-    eval_payload["data_hash"] = data_hash
-    existing_gen = _parse_timestamp(eval_payload.get("generated_at"))
-    saved_dt = _parse_timestamp(saved_at)
-    if existing_gen is None or (saved_dt is not None and existing_gen < saved_dt):
-        eval_payload["generated_at"] = saved_at
+    eff_model_config = dict(
+        model_config
+        or getattr(model, "training_config", None)
+        or {
+            "n_in": len(FEATURE_NAMES),
+            "hidden": [64, 32],
+            "dropout": 0.1,
+            "seed": int(split_manifest.get("seed", 42)),
+        }
+    )
 
     feature_schema_path = out_dir / "feature_schema.json"
     provenance_path = out_dir / "dataset_provenance.json"
@@ -399,9 +504,20 @@ def save_verified_nnr_artifact_bundle(
     eval_report_path = out_dir / "evaluation_report.json"
     metadata_path = out_dir / "metadata.json"
 
+    # Step 3: Write split_manifest.json (plus standalone schema & provenance)
+    split_payload = dict(split_manifest)
+    split_payload.setdefault("dataset_hash", data_hash)
     feature_schema_path.write_text(json.dumps(feature_schema, indent=2), encoding="utf-8")
     provenance_path.write_text(json.dumps(dataset_provenance, indent=2), encoding="utf-8")
     split_manifest_path.write_text(json.dumps(split_payload, indent=2), encoding="utf-8")
+
+    # Step 4: Write evaluation_report.json with generated_at >= saved_at
+    eval_payload = dict(evaluation_report)
+    eval_payload["checkpoint_hash_sha256"] = ckpt_hash
+    eval_payload["data_hash"] = data_hash
+    existing_gen = _parse_timestamp(eval_payload.get("generated_at"))
+    if existing_gen is None or existing_gen <= saved_dt:
+        eval_payload["generated_at"] = (saved_dt + timedelta(milliseconds=1)).isoformat()
     eval_report_path.write_text(json.dumps(eval_payload, indent=2), encoding="utf-8")
 
     bundle_files = {
@@ -413,8 +529,10 @@ def save_verified_nnr_artifact_bundle(
         "evaluation_report": str(eval_report_path),
     }
 
+    # Step 5: Write metadata.json
     metadata_payload = {
         "architecture_version": ARCHITECTURE_VERSION,
+        "model_config": eff_model_config,
         "feature_schema": feature_schema,
         "feature_schema_path": str(feature_schema_path),
         "intervention_enum_version": INTERVENTION_ENUM_VERSION,
@@ -428,6 +546,7 @@ def save_verified_nnr_artifact_bundle(
     }
     metadata_path.write_text(json.dumps(metadata_payload, indent=2), encoding="utf-8")
 
+    # Step 6: Run verify_nnr_checkpoint(...) immediately after saving
     verification = verify_nnr_checkpoint(str(ckpt_path))
     if not verification.verified:
         raise NNRCheckpointError(
@@ -442,6 +561,21 @@ def save_verified_nnr_artifact_bundle(
     }
 
 
+def resolve_production_nnr_checkpoint(
+    preferred_v2_path: str | Path = CANDIDATE_V2_NNR_CHECKPOINT,
+) -> str:
+    """Return the verified v2 checkpoint path if available and verified; else ``DEFAULT_NNR_CHECKPOINT``.
+
+    ``DEFAULT_NNR_CHECKPOINT`` remains ``models/causaltwin_nnr_v1/utility_mlp.pt``
+    so production ranking stays safely blocked until a verified v2 bundle exists.
+    """
+
+    v2 = Path(preferred_v2_path)
+    if v2.exists() and verify_nnr_checkpoint(str(v2)).verified:
+        return str(v2)
+    return DEFAULT_NNR_CHECKPOINT
+
+
 def load_verified_nnr_checkpoint(
     path: str | None = None,
     *,
@@ -453,7 +587,8 @@ def load_verified_nnr_checkpoint(
     initialized (random-weight) model.
     """
 
-    verification = verify_nnr_checkpoint(path, model_factory=model_factory)
+    target_path = path if path is not None else resolve_production_nnr_checkpoint()
+    verification = verify_nnr_checkpoint(target_path, model_factory=model_factory)
     if not verification.verified:
         raise NNRCheckpointError(
             "refusing to load NNR checkpoint: "
@@ -461,6 +596,9 @@ def load_verified_nnr_checkpoint(
         )
     model = model_factory()
     model.load_state_dict(verification.state_dict, strict=True)
+    setattr(model, "checkpoint_hash_sha256", verification.checkpoint_hash)
+    setattr(model, "checkpoint_path", verification.checkpoint_path)
+    setattr(model, "eval_verified", True)
     model.eval()
     return model
 

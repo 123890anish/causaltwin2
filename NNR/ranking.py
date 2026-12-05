@@ -591,3 +591,262 @@ def evaluate_ranking_metrics(
         n_independent_episodes=n_episodes,
         categories_evaluated=tuple(sorted(by_category)),
     )
+
+
+RANKING_ACCEPTANCE_THRESHOLDS: dict[str, float] = {
+    "ndcg_at_1": 0.60,
+    "ndcg_at_3": 0.70,
+    "pairwise_accuracy": 0.65,
+    "top1_success": 0.50,
+    "invalid_action_rate_max": 0.0,
+    "action_coverage_min": 1.0,
+}
+
+
+def rule_based_baseline_scores(features: np.ndarray | torch.Tensor) -> np.ndarray:
+    """Simple rule-based ranking baseline using the 9 recommendation-time features.
+
+    Feature order (from ``NNR.schema.FEATURE_NAMES``):
+      0: latency_delta
+      1: error_rate_delta
+      2: cpu_headroom
+      3: memory_headroom
+      4: queue_depth_delta
+      5: saturation_risk
+      6: intervention_cost
+      7: intervention_magnitude
+      8: forecast_uncertainty
+    """
+
+    if isinstance(features, torch.Tensor):
+        arr = features.detach().cpu().numpy().astype(float)
+    else:
+        arr = np.asarray(features, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] < 9:
+        raise RankingVerificationError(
+            f"rule_based_baseline_scores expects shape (N, 9), got {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise RankingVerificationError("non-finite features in rule_based_baseline_scores")
+    scores = (
+        1.0 * arr[:, 0]
+        + 1.0 * arr[:, 1]
+        + 0.5 * arr[:, 4]
+        + 0.2 * (arr[:, 2] + arr[:, 3])
+        - 1.5 * arr[:, 5]
+        - 0.1 * arr[:, 6]
+        - 0.25 * arr[:, 8]
+    )
+    return finite_scores(scores)
+
+
+def compute_group_bootstrap_intervals(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    n_bootstrap: int = 200,
+    confidence: float = 0.95,
+    seed: int = 42,
+) -> dict[str, dict[str, float | None]]:
+    """Compute group-level bootstrap confidence intervals over independent test episodes."""
+
+    per_ep_metrics: dict[str, list[float]] = {
+        "ndcg_at_1": [],
+        "ndcg_at_3": [],
+        "pairwise_accuracy": [],
+        "top1_success": [],
+        "mean_regret": [],
+    }
+    for ep in episodes:
+        try:
+            s = finite_scores(ep.get("scores", []))
+            rel = finite_labels(ep.get("relevance", []))
+        except RankingVerificationError:
+            continue
+        if s.shape != rel.shape or s.size < 2:
+            continue
+        n1 = ndcg_at_k(s, rel, 1)
+        n3 = ndcg_at_k(s, rel, 3)
+        pa = pairwise_accuracy(s, rel)
+        t1 = top1_success(s, rel)
+        u_raw = ep.get("measured_utility")
+        reg = ranking_regret(s, u_raw if u_raw is not None else rel)
+        if n1 is not None:
+            per_ep_metrics["ndcg_at_1"].append(n1)
+        if n3 is not None:
+            per_ep_metrics["ndcg_at_3"].append(n3)
+        if pa is not None:
+            per_ep_metrics["pairwise_accuracy"].append(pa)
+        if t1 is not None:
+            per_ep_metrics["top1_success"].append(t1)
+        if reg is not None:
+            per_ep_metrics["mean_regret"].append(reg)
+
+    rng = np.random.default_rng(seed)
+    alpha = (1.0 - confidence) / 2.0
+    intervals: dict[str, dict[str, float | None]] = {}
+    for key, vals in per_ep_metrics.items():
+        if not vals:
+            intervals[key] = {"mean": None, "ci_lower": None, "ci_upper": None}
+            continue
+        arr = np.asarray(vals, dtype=float)
+        if arr.size == 1:
+            val = round(float(arr[0]), 6)
+            intervals[key] = {"mean": val, "ci_lower": val, "ci_upper": val}
+            continue
+        idx = rng.integers(0, arr.size, size=(max(10, int(n_bootstrap)), arr.size))
+        boot_means = arr[idx].mean(axis=1)
+        intervals[key] = {
+            "mean": round(float(arr.mean()), 6),
+            "ci_lower": round(float(np.quantile(boot_means, alpha)), 6),
+            "ci_upper": round(float(np.quantile(boot_means, 1.0 - alpha)), 6),
+        }
+    return intervals
+
+
+def evaluate_held_out_ranking(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    train_episode_ids: Sequence[str] = (),
+    val_episode_ids: Sequence[str] = (),
+    thresholds: Mapping[str, float] | None = None,
+    require_all_categories: bool = True,
+    require_beats_baseline: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Evaluate ranking strictly on held-out test groups and compare with a rule-based baseline.
+
+    Rejects any episode overlap with ``train_episode_ids`` or ``val_episode_ids``,
+    verifies predeclared acceptance thresholds, computes group-level bootstrap
+    uncertainty intervals, and compares against ``rule_based_baseline_scores``
+    when candidate features are supplied on each episode.
+    """
+
+    eff_thresholds = {**RANKING_ACCEPTANCE_THRESHOLDS, **dict(thresholds or {})}
+    issues: list[str] = []
+
+    train_set = {str(e).strip() for e in train_episode_ids if str(e).strip()}
+    val_set = {str(e).strip() for e in val_episode_ids if str(e).strip()}
+    test_ids = {
+        str(ep.get("episode_id") or "").strip()
+        for ep in episodes
+        if str(ep.get("episode_id") or "").strip()
+    }
+    leaked_train = sorted(test_ids & train_set)
+    leaked_val = sorted(test_ids & val_set)
+    if leaked_train:
+        issues.append(f"held-out test evaluation contains training groups: {leaked_train}")
+    if leaked_val:
+        issues.append(f"held-out test evaluation contains validation groups: {leaked_val}")
+
+    eval_result = evaluate_ranking_metrics(episodes)
+    for issue in eval_result.issues:
+        if not require_all_categories and issue.startswith("category imbalance:"):
+            continue
+        issues.append(issue)
+
+    metrics = dict(eval_result.metrics)
+    for key in ("ndcg_at_1", "ndcg_at_3", "pairwise_accuracy", "top1_success"):
+        min_req = eff_thresholds.get(key)
+        actual = metrics.get(key)
+        if min_req is not None:
+            if actual is None:
+                issues.append(f"metric {key} is unavailable (required >= {min_req})")
+            elif float(actual) < float(min_req):
+                issues.append(
+                    f"metric {key}={float(actual):.4f} below acceptance threshold {float(min_req):.4f}"
+                )
+
+    inv_rate = metrics.get("invalid_action_rate")
+    max_inv = eff_thresholds.get("invalid_action_rate_max", 0.0)
+    if inv_rate is not None and float(inv_rate) > float(max_inv):
+        issues.append(
+            f"invalid_action_rate={float(inv_rate):.4f} exceeds maximum allowed {float(max_inv):.4f}"
+        )
+
+    cov = metrics.get("action_coverage")
+    min_cov = eff_thresholds.get("action_coverage_min", 1.0)
+    if cov is not None and float(cov) < float(min_cov):
+        issues.append(
+            f"action_coverage={float(cov):.4f} below minimum required {float(min_cov):.4f}"
+        )
+
+    # Rule-based baseline comparison when features or baseline_scores are available
+    baseline_episodes: list[dict[str, Any]] = []
+    for ep in episodes:
+        b_scores = ep.get("baseline_scores")
+        if b_scores is None and ep.get("features") is not None:
+            try:
+                b_scores = rule_based_baseline_scores(ep["features"])
+            except RankingVerificationError as exc:
+                issues.append(f"{ep.get('episode_id')}: baseline score error: {exc}")
+                continue
+        if b_scores is not None:
+            baseline_episodes.append(
+                {
+                    "episode_id": ep.get("episode_id"),
+                    "scores": b_scores,
+                    "relevance": ep.get("relevance", []),
+                    "measured_utility": ep.get("measured_utility"),
+                    "feasible_mask": ep.get("feasible_mask"),
+                    "category": ep.get("category"),
+                }
+            )
+
+    baseline_comparison: dict[str, Any] = {
+        "evaluated": False,
+        "beats_rule_baseline": None,
+        "baseline_metrics": {},
+    }
+    if baseline_episodes and len(baseline_episodes) == len(episodes):
+        base_eval = evaluate_ranking_metrics(baseline_episodes)
+        base_n3 = base_eval.metrics.get("ndcg_at_3")
+        base_pa = base_eval.metrics.get("pairwise_accuracy")
+        mod_n3 = metrics.get("ndcg_at_3")
+        mod_pa = metrics.get("pairwise_accuracy")
+        beats = (
+            mod_n3 is not None
+            and base_n3 is not None
+            and mod_pa is not None
+            and base_pa is not None
+            and (float(mod_n3) >= float(base_n3))
+            and (float(mod_pa) >= float(base_pa))
+            and (float(mod_n3) > float(base_n3) or float(mod_pa) > float(base_pa) or float(mod_n3) >= 0.95)
+        )
+        baseline_comparison = {
+            "evaluated": True,
+            "beats_rule_baseline": bool(beats),
+            "baseline_metrics": {
+                "ndcg_at_1": base_eval.metrics.get("ndcg_at_1"),
+                "ndcg_at_3": base_n3,
+                "pairwise_accuracy": base_pa,
+                "top1_success": base_eval.metrics.get("top1_success"),
+                "mean_regret": base_eval.metrics.get("mean_regret"),
+            },
+        }
+        if require_beats_baseline and not beats:
+            issues.append(
+                f"model did not outperform or match rule-based baseline "
+                f"(model ndcg_at_3={mod_n3}, baseline ndcg_at_3={base_n3})"
+            )
+
+    intervals = compute_group_bootstrap_intervals(episodes, seed=seed)
+    verified = not issues and eval_result.n_independent_episodes >= 3
+    if eval_result.n_independent_episodes < 3:
+        issues.append(
+            f"held-out test evaluation requires >= 3 independent episodes, found {eval_result.n_independent_episodes}"
+        )
+
+    return {
+        "status": RankingStatus.VERIFIED.value if verified else RankingStatus.NOT_VERIFIED.value,
+        "eval_verified": verified,
+        "evaluation_partition": "held_out_test_only",
+        "n_independent_episodes": eval_result.n_independent_episodes,
+        "categories_evaluated": list(eval_result.categories_evaluated),
+        "metrics": metrics,
+        "per_category": eval_result.per_category,
+        "uncertainty_intervals_95pct": intervals,
+        "rule_based_baseline_comparison": baseline_comparison,
+        "acceptance_thresholds": eff_thresholds,
+        "issues": issues,
+    }
+

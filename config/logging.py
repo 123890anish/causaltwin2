@@ -10,9 +10,31 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import logfire
+try:
+    import logfire  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    logfire = None  # type: ignore[assignment]
 
-from config.settings import get_settings
+try:
+    from config.settings import get_settings
+except ImportError:  # pragma: no cover
+    def get_settings() -> Any:  # type: ignore[misc]
+        class _FallbackSettings:
+            env = "test"
+            logfire_enabled = False
+            logfire_send_to_logfire = "never"
+            logfire_token = None
+            logfire_service_name = "causaltwin"
+            logfire_service_version = "0.1.0"
+            logfire_environment = "test"
+            logfire_console = False
+            resolved_logfire_service_name = "causaltwin"
+            resolved_logfire_service_version = "0.1.0"
+            resolved_logfire_environment = "test"
+            resolved_logfire_token = None
+            resolved_logfire_console = False
+
+        return _FallbackSettings()
 
 logger = logging.getLogger("causaltwin.observability")
 
@@ -323,12 +345,24 @@ def reset_observability_for_tests() -> None:
     get_settings.cache_clear()
 
 
+class _NoopSpan:
+    def __init__(self, name: str, attributes: dict[str, Any]) -> None:
+        self.name = name
+        self.attributes = dict(attributes)
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        self.attributes[key] = value
+
+
 @contextmanager
 def traced_span(name: str, **attributes: Any) -> Iterator[Any]:
     """Open a Logfire span with automatic configuration and recursive secret scrubbing."""
     if not _CONFIGURED:
         configure_observability()
     safe_attrs = _scrub_attributes(attributes)
+    if logfire is None:
+        yield _NoopSpan(name, safe_attrs)
+        return
     with logfire.span(name, **safe_attrs) as span:
         yield span
 
@@ -338,6 +372,9 @@ def record_pipeline_step(step: str, duration_ms: float, **attributes: Any) -> No
     if not _CONFIGURED:
         configure_observability()
     safe_attrs = _scrub_attributes(attributes)
+    if logfire is None:
+        logger.debug("data_pipeline.step step=%s duration_ms=%.3f attrs=%s", step, duration_ms, safe_attrs)
+        return
     logfire.info(
         "data_pipeline.step",
         step=step,
@@ -402,3 +439,61 @@ def record_model_inference_span(
     except Exception as exc:  # noqa: BLE001 - observability must never crash inference
         logger.debug("Skipping Logfire model.inference emission: %s", type(exc).__name__)
     return safe_attrs
+
+
+def record_qwen_mcda_decision_span(
+    *,
+    test_case_id: str,
+    qwen_model_name: str,
+    qwen_config: dict[str, Any] | None = None,
+    model_initialization_duration_s: float = 0.0,
+    inference_duration_s: float = 0.0,
+    candidate_generation_duration_s: float = 0.0,
+    candidate_count: int = 0,
+    validation_outcomes: list[dict[str, Any]] | None = None,
+    shortlisted_candidate_ids: list[str] | None = None,
+    experiment_ids: list[str] | None = None,
+    evaluation_measurements: dict[str, Any] | None = None,
+    mcda_scores: dict[str, float | None] | None = None,
+    final_selection: str | None = None,
+    final_status: str = "NO_VALIDATED_SOLUTION",
+    stage_timings_ms: dict[str, float] | None = None,
+    total_execution_time_s: float = 0.0,
+    errors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Emit Phase 10 structured Logfire event for Qwen3 + MCDA decision evaluation with secret scrubbing."""
+    val_list = list(validation_outcomes or [])
+    meas_dict = dict(evaluation_measurements or {})
+    payload: dict[str, Any] = {
+        "incident_id": str(test_case_id),
+        "test_case_id": str(test_case_id),
+        "qwen_model_name": str(qwen_model_name),
+        "qwen_config": dict(qwen_config or {}),
+        "model_initialization_duration_s": round(float(model_initialization_duration_s), 6),
+        "inference_duration_s": round(float(inference_duration_s), 6),
+        "candidate_generation_duration_s": round(float(candidate_generation_duration_s), 6),
+        "candidate_count": int(candidate_count),
+        "validation_results": val_list,
+        "validation_outcomes": val_list,
+        "shortlisted_candidate_ids": list(shortlisted_candidate_ids or []),
+        "experiment_ids": list(experiment_ids or []),
+        "measured_outcomes": meas_dict,
+        "evaluation_measurements": meas_dict,
+        "mcda_scores": dict(mcda_scores or {}),
+        "selected_candidate": final_selection,
+        "final_selection": final_selection,
+        "final_status": str(final_status),
+        "stage_timings_ms": dict(stage_timings_ms or {}),
+        "total_execution_time_s": round(float(total_execution_time_s), 6),
+        "errors": list(errors or []),
+    }
+    safe_attrs = _scrub_attributes(payload)
+    try:
+        if not _CONFIGURED:
+            configure_observability()
+        if logfire is not None:
+            logfire.info("workflow.qwen3_mcda_decision", **safe_attrs)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping Logfire workflow.qwen3_mcda_decision emission: %s", type(exc).__name__)
+    return safe_attrs
+

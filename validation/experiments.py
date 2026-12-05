@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
 
 def evaluate_controlled_experiment(
@@ -18,12 +21,12 @@ def evaluate_controlled_experiment(
     for metric, ctrl_vals in control_metrics.items():
         if metric not in treatment_metrics:
             continue
-        c_arr = np.asarray(ctrl_vals, dtype=float)
-        t_arr = np.asarray(treatment_metrics[metric], dtype=float)
-        if len(c_arr) == 0 or len(t_arr) == 0:
+        c_list = [float(x) for x in ctrl_vals]
+        t_list = [float(x) for x in treatment_metrics[metric]]
+        if len(c_list) == 0 or len(t_list) == 0:
             continue
-        c_mean = float(np.mean(c_arr))
-        t_mean = float(np.mean(t_arr))
+        c_mean = float(np.mean(c_list)) if np is not None else sum(c_list) / len(c_list)
+        t_mean = float(np.mean(t_list)) if np is not None else sum(t_list) / len(t_list)
         abs_diff = t_mean - c_mean
         rel_diff = abs_diff / (abs(c_mean) + 1e-9)
         lifts[metric] = {
